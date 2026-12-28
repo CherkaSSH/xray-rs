@@ -45,6 +45,17 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      - name: Cache upstream Go Xray reference & geodata
+        uses: actions/cache@v4
+        with:
+          path: |
+            .cache/xray-upstream
+            .cache/xray-core-src
+          key: xray-upstream-${{ hashFiles('scripts/fetch-upstream.sh') }}
+
+      - name: Fetch pinned geodata assets
+        run: ./scripts/fetch-upstream.sh
+
       - name: Workspace library & binary tests (full)
         run: cargo test --lib --bins --workspace
 

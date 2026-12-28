@@ -203,8 +203,9 @@ where
                         let (control, mut controls) = mpsc::channel::<Bytes>(CONTROL_CAPACITY);
                         let server = mux::Server::default();
                         workers.spawn(async move {
-                            let mut serving =
-                                Box::pin(server.serve_reverse(stream, dispatcher, context, control));
+                            let mut serving = std::pin::pin!(server.serve_reverse(
+                                stream, dispatcher, context, control
+                            ));
                             loop {
                                 tokio::select! {
                                     result = serving.as_mut() => {
@@ -401,7 +402,7 @@ mod tests {
             let (control, mut controls) = mpsc::channel::<Bytes>(8);
             let server = mux::Server::default();
             let mut serving =
-                Box::pin(server.serve_reverse(stream, dispatcher, context(), control));
+                std::pin::pin!(server.serve_reverse(stream, dispatcher, context(), control));
             loop {
                 tokio::select! {
                     result = serving.as_mut() => return result,

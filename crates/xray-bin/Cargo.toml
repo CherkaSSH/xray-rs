@@ -1,0 +1,78 @@
+[package]
+name = "xray-bin"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "xray-rs"
+path = "src/main.rs"
+
+[features]
+default = ["full"]
+full = [
+    "commander",
+    "extra-formats",
+    "extra-cli",
+    "xray-common/full",
+    "xray-config/full",
+    "xray-transport/full",
+    "xray-proxy/full",
+    "xray-app/full",
+]
+# Minimal OpenWrt/router feature set (all proxy protocols & transports, no Lua/commander/pb/yaml/toml/xdrive/kcp/extra-cli).
+# Combine with `low-mem` for single-thread + 16 KiB buffers (--features router,low-mem).
+router = []
+low-mem = ["xray-common/low-mem", "xray-proxy/low-mem", "xray-app/low-mem"]
+commander = ["dep:tonic", "dep:reqwest", "dep:prost", "xray-app/commander"]
+extra-formats = ["xray-config/extra-formats"]
+extra-cli = [
+    "dep:ml-dsa",
+    "dep:ml-kem",
+    "dep:rcgen",
+    "dep:ed25519-dalek",
+    "dep:x25519-dalek",
+    "dep:rustls",
+    "dep:rustls-pemfile",
+    "dep:tokio-rustls",
+    "dep:webpki-roots",
+]
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+blake3.workspace = true
+ed25519-dalek = { workspace = true, optional = true }
+hex.workspace = true
+http.workspace = true
+libc.workspace = true
+ml-dsa = { workspace = true, optional = true }
+ml-kem = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+rand.workspace = true
+rcgen = { workspace = true, optional = true }
+reqwest = { workspace = true, optional = true }
+rustls = { workspace = true, optional = true }
+rustls-pemfile = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-rustls = { workspace = true, optional = true }
+tokio-util.workspace = true
+tonic = { workspace = true, optional = true }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+webpki-roots = { workspace = true, optional = true }
+x25519-dalek = { workspace = true, optional = true }
+xray-app = { workspace = true, default-features = false }
+xray-common = { workspace = true, default-features = false }
+xray-config = { workspace = true, default-features = false }
+xray-proxy = { workspace = true, default-features = false }
+xray-transport = { workspace = true, default-features = false }

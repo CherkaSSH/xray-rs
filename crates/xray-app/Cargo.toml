@@ -1,0 +1,71 @@
+[package]
+name = "xray-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["full"]
+full = [
+    "lua",
+    "commander",
+    "extra-apps",
+    "xray-common/full",
+    "xray-config/full",
+    "xray-transport/full",
+    "xray-proxy/full",
+]
+lua = ["dep:mlua", "xray-common/lua", "xray-config/lua", "xray-transport/lua"]
+commander = ["dep:tonic", "dep:tower", "xray-config/extra-formats"]
+extra-apps = ["dep:croner"]
+low-mem = ["xray-common/low-mem", "xray-proxy/low-mem"]
+
+[dependencies]
+async-trait.workspace = true
+base64.workspace = true
+bytes.workspace = true
+croner = { workspace = true, optional = true }
+dashmap.workspace = true
+flate2.workspace = true
+futures-util.workspace = true
+hex.workspace = true
+hickory-proto.workspace = true
+http.workspace = true
+http-body-util.workspace = true
+httparse.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+ipnet.workspace = true
+libc.workspace = true
+lru.workspace = true
+mlua = { workspace = true, optional = true }
+pin-project-lite.workspace = true
+prost.workspace = true
+quinn.workspace = true
+rand.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rustls.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+time.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+tokio-util.workspace = true
+tonic = { workspace = true, optional = true }
+tower = { workspace = true, optional = true }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
+uuid.workspace = true
+xray-common = { workspace = true, default-features = false }
+xray-config = { workspace = true, default-features = false }
+xray-proxy = { workspace = true, default-features = false }
+xray-transport = { workspace = true, default-features = false }
+
+[dev-dependencies]
+tempfile.workspace = true

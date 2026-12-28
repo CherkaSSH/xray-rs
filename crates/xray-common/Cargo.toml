@@ -1,0 +1,49 @@
+[package]
+name = "xray-common"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = ["full"]
+full = ["lua"]
+lua = ["dep:mlua", "dep:ed25519-dalek", "dep:regex"]
+low-mem = []
+
+[dependencies]
+aes.workspace = true
+aes-gcm.workspace = true
+async-trait.workspace = true
+base64.workspace = true
+blake3.workspace = true
+bytes.workspace = true
+flate2.workspace = true
+hex.workspace = true
+hkdf.workspace = true
+hmac.workspace = true
+md-5.workspace = true
+mlua = { workspace = true, optional = true }
+rand.workspace = true
+regex = { workspace = true, optional = true }
+serde.workspace = true
+sha2.workspace = true
+sha3.workspace = true
+subtle.workspace = true
+thiserror.workspace = true
+time.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+x25519-dalek.workspace = true
+ed25519-dalek = { workspace = true, optional = true }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nix.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+serde_json.workspace = true

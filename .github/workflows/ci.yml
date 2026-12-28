@@ -1,0 +1,124 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: 1
+
+jobs:
+  check:
+    name: Feature Matrix & Clippy
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Clippy full (default) + workspace all-targets
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Clippy full + low-mem
+        run: cargo clippy -p xray-bin --features low-mem -- -D warnings
+
+      - name: Clippy router
+        run: cargo clippy -p xray-bin --no-default-features --features router -- -D warnings
+
+      - name: Clippy router + low-mem
+        run: cargo clippy -p xray-bin --no-default-features --features router,low-mem -- -D warnings
+
+  unit-tests:
+    name: Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Workspace library & binary tests (full)
+        run: cargo test --lib --bins --workspace
+
+      - name: Minimal low-mem unit tests
+        run: |
+          cargo test -p xray-common --no-default-features --features low-mem
+          cargo test -p xray-config --no-default-features -- geodata
+          cargo test -p xray-app --no-default-features --features low-mem --lib -- dispatcher policy
+          cargo test -p xray-proxy --no-default-features --features low-mem --lib -- vmess socks freedom serve
+
+  scenarios:
+    name: Scenario Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build xray-rs binary
+        run: cargo build -p xray-bin
+
+      - name: Run standalone loopback scenarios
+        run: |
+          cargo test -p xray-tests \
+            --test scenarios_socks_http \
+            --test scenarios_vless \
+            --test scenarios_vmess \
+            --test scenarios_trojan \
+            --test scenarios_shadowsocks \
+            --test scenarios_transports \
+            --test scenarios_features
+
+  interop:
+    name: Upstream Go Xray Interop
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Cache upstream Go Xray reference
+        uses: actions/cache@v4
+        with:
+          path: |
+            .cache/xray-upstream
+            .cache/xray-core-src
+          key: xray-upstream-${{ hashFiles('scripts/fetch-upstream.sh') }}
+
+      - name: Fetch pinned upstream Go Xray
+        run: ./scripts/fetch-upstream.sh
+
+      - name: Build xray-rs binary
+        run: cargo build -p xray-bin
+
+      - name: Run Go Xray interop tests
+        run: |
+          cargo test -p xray-tests \
+            --test interop_protocols \
+            --test interop_transports_api \
+            --test interop_v26_parity \
+            --test interop_v26_complete
+
+  nix:
+    name: Nix Flake
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@v17
+      - uses: DeterminateSystems/magic-nix-cache-action@v13
+
+      - name: Evaluate flake outputs
+        run: nix flake check --no-build
+
+      - name: Build router low-mem package
+        run: |
+          nix build .#xray-rs-router-low-mem -L
+          ./result/bin/xray-rs version

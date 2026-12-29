@@ -768,7 +768,7 @@ impl ShadowsocksServerConfig {
     }
 }
 
-fn decode_wg_key(k: &str) -> Option<[u8; 32]> {
+pub(crate) fn decode_wg_key(k: &str) -> Option<[u8; 32]> {
     if k.len() == 64 {
         let mut out = [0u8; 32];
         hex::decode_to_slice(k, &mut out).ok()?;

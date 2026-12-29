@@ -111,6 +111,7 @@ pub use app::*;
 pub use protocol::*;
 pub use transport::*;
 pub use types::Int32Range;
+pub(crate) use validate::decode_wg_key;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

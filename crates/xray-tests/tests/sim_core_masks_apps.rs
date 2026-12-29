@@ -929,7 +929,7 @@ async fn sim_observatory_balancer_and_singbox_urltest_clash_api_complete() -> Re
         }
     });
 
-    let translated = xray_config::translate_if_singbox(singbox);
+    let translated = xray_config::translate_if_singbox(singbox)?;
     let inst = RustInstanceHandle::start(&translated).await?;
 
     let res = timeout(Duration::from_secs(15), async {

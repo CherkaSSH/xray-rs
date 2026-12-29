@@ -1,527 +1,463 @@
-//! Sing-box JSON configuration auto-detection and translation to Xray-rewrite [`Config`].
-//!
-//! Automatically detects sing-box JSON format (inbounds/outbounds using `"type"`
-//! instead of `"protocol"`, top-level `"route"` or `"experimental"`) and translates:
-//! - Inbounds (`mixed`, `socks`, `http`, `direct`, `redirect`, `tproxy`, `tun`,
-//!   `vless`, `vmess`, `trojan`, `shadowsocks`, `hysteria`, `hysteria2`, `tuic`,
-//!   `anytls`, `shadowtls`, `naive`, `trusttunnel`, `juicity`, `snell`, `ssh`,
-//!   `mieru`, `shadowsocksr`, DNS tunnels, WebRTC/VK tunnels, etc.)
-//! - Outbounds (`direct` -> `freedom`, `block` -> `blackhole`, `selector`, `urltest`,
-//!   `auto-selector`, `wireguard`, plus all proxy protocols)
-//! - `route` rules (`domain`, `domain_suffix`, `domain_keyword`, `domain_regex`,
-//!   `ip_cidr`, `port`, `port_range`, `network`, `protocol`, `inbound`, `outbound`,
-//!   `action: "reject"`, `final`)
-//! - `dns` servers
-//! - `experimental.clash_api` (preserved natively for the Clash REST API server)
+//! Translate sing-box documents without serializing native structs and their defaults.
+
+mod protocol;
+mod routing;
+mod stream;
+#[cfg(test)]
+mod tests;
+mod wireguard;
 
 use crate::Config;
+use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use xray_common::{Result, XrayError};
 
-/// Returns `true` if the JSON root object looks like a sing-box configuration.
-pub fn is_singbox_json(root: &Value) -> bool {
-    let Some(obj) = root.as_object() else {
-        return false;
-    };
-    if obj.contains_key("route") || obj.contains_key("experimental") {
-        return true;
+type Obj = Map<String, Value>;
+
+fn unsupported(path: &str) -> XrayError {
+    XrayError::Config(format!("cannot convert setting {path}"))
+}
+
+fn check_keys(obj: &Obj, allowed: &[&str]) -> Result<()> {
+    if let Some(key) = obj.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(unsupported(key));
     }
-    for key in ["inbounds", "outbounds"] {
-        if let Some(arr) = obj.get(key).and_then(Value::as_array)
-            && arr
-                .iter()
-                .any(|item| item.get("type").is_some() && item.get("protocol").is_none())
-        {
-            return true;
+    Ok(())
+}
+
+fn rename(obj: &mut Obj, from: &str, to: &str) -> Result<()> {
+    if let Some(value) = obj.remove(from) {
+        insert(obj, to, value)?;
+    }
+    Ok(())
+}
+
+fn insert(obj: &mut Obj, key: &str, value: Value) -> Result<()> {
+    if obj.insert(key.to_owned(), value).is_some() {
+        return Err(XrayError::Config(format!("conflicting values for {key}")));
+    }
+    Ok(())
+}
+
+fn object(value: Value, name: &str) -> Result<Obj> {
+    match value {
+        Value::Object(obj) => Ok(obj),
+        _ => Err(XrayError::Config(format!("expected object for {name}"))),
+    }
+}
+
+fn take_object(obj: &mut Obj, key: &str) -> Result<Obj> {
+    match obj.remove(key) {
+        None | Some(Value::Null) => Ok(Obj::new()),
+        Some(value) => object(value, key),
+    }
+}
+
+fn take_name(obj: &mut Obj, key: &str) -> Result<String> {
+    match obj.remove(key) {
+        Some(Value::String(mut name)) if !name.is_empty() => {
+            name.make_ascii_lowercase();
+            Ok(name)
+        }
+        _ => Err(XrayError::Config(format!("missing or invalid {key}"))),
+    }
+}
+
+fn handlers(root: &mut Obj, mut map: impl FnMut(Obj, bool) -> Result<Obj>) -> Result<()> {
+    for (key, inbound) in [("inbounds", true), ("outbounds", false)] {
+        let Some(value) = root.get_mut(key) else {
+            continue;
+        };
+        let entries = value.as_array_mut().ok_or_else(|| unsupported(key))?;
+        for (i, entry) in entries.iter_mut().enumerate() {
+            let item = object(entry.take(), key)
+                .and_then(|item| map(item, inbound))
+                .map_err(|e| XrayError::Config(format!("{key}[{i}]: {e}")))?;
+            *entry = Value::Object(item);
         }
     }
-    false
+    Ok(())
 }
 
-/// If `value` is a sing-box config JSON, translate it into an Xray-rewrite JSON value;
-/// otherwise return `value` unchanged.
-pub fn translate_if_singbox(value: Value) -> Value {
+/// Native documents can also contain `experimental.clash_api`. That key alone
+/// must not cause native DNS, routing, or logging settings to be reinterpreted.
+pub fn is_singbox_json(root: &Value) -> bool {
+    root.get("route").is_some()
+        || root.get("endpoints").is_some()
+        || singbox_log(&root["log"])
+        || singbox_dns(&root["dns"])
+        || ["inbounds", "outbounds"].iter().any(|key| {
+            root[key].as_array().is_some_and(|entries| {
+                entries
+                    .iter()
+                    .any(|v| v.get("type").is_some() && v.get("protocol").is_none())
+            })
+        })
+}
+
+fn singbox_log(log: &Value) -> bool {
+    ["level", "disabled", "timestamp", "output"]
+        .iter()
+        .any(|k| log.get(k).is_some())
+}
+
+fn singbox_dns(dns: &Value) -> bool {
+    ["rules", "final", "strategy", "disable_cache"]
+        .iter()
+        .any(|k| dns.get(k).is_some())
+        || dns["servers"].as_array().is_some_and(|servers| {
+            servers.iter().any(|server| {
+                server.get("type").is_some()
+                    || server.get("tag").is_some()
+                    || server.get("address").is_some_and(|v| v == "local")
+            })
+        })
+}
+
+/// Auto-detect sing-box fields for the runtime loader.
+pub fn translate_if_singbox(value: Value) -> Result<Value> {
+    import(value, false)
+}
+
+pub(crate) fn import(value: Value, strict: bool) -> Result<Value> {
     if !is_singbox_json(&value) {
-        return value;
+        return Ok(value);
     }
-    translate_singbox_value(value)
+    let mut root = object(value, "config")?;
+    if root.contains_key("routing") && root.contains_key("route") {
+        return Err(XrayError::Config(
+            "use either routing or route, not both".into(),
+        ));
+    }
+    handlers(&mut root, |handler, inbound| {
+        import_handler(handler, inbound, strict)
+    })?;
+    wireguard::import_endpoints(&mut root)?;
+
+    // Identify each section independently. A sing-box outbound must not
+    // reinterpret a native log or DNS block in the same file.
+    routing::import(&mut root, strict)?;
+    Ok(Value::Object(root))
 }
 
-/// Parse a sing-box (or standard Xray) JSON [`Value`] directly into a validated [`Config`].
+/// Parse a sing-box or native document and validate it for use by xray-rs.
 pub fn parse_config_value(value: Value) -> Result<Config> {
-    let translated = translate_if_singbox(value);
-    let mut cfg: Config = serde_json::from_value(translated)
+    validate(&translate_if_singbox(value)?)
+}
+
+pub(crate) fn validate(value: &Value) -> Result<Config> {
+    let mut cfg = Config::deserialize(value)
         .map_err(|e| XrayError::Config(format!("config parse error: {e}")))?;
     cfg.apply_defaults();
     cfg.validate()?;
     Ok(cfg)
 }
 
-fn translate_singbox_value(root: Value) -> Value {
-    let Some(mut src) = root.as_object().cloned() else {
-        return root;
-    };
-    let mut dst = Map::new();
-
-    // Log
-    if let Some(log) = src.remove("log") {
-        let mut xlog = Map::new();
-        if let Some(lobj) = log.as_object()
-            && let Some(level) = lobj.get("level").and_then(Value::as_str)
-        {
-            let mapped = match level.to_ascii_lowercase().as_str() {
-                "trace" | "debug" => "debug",
-                "info" => "info",
-                "warn" | "warning" => "warning",
-                "error" | "fatal" | "panic" => "error",
-                "disabled" | "none" => "none",
-                _ => "warning",
-            };
-            xlog.insert("loglevel".into(), Value::String(mapped.into()));
-        }
-        dst.insert("log".into(), Value::Object(xlog));
-    }
-
-    // Experimental (clash_api)
-    if let Some(exp) = src.remove("experimental") {
-        dst.insert("experimental".into(), exp);
-    }
-
-    // Inbounds
-    if let Some(Value::Array(inbounds)) = src.remove("inbounds") {
-        let translated: Vec<Value> = inbounds.into_iter().map(translate_inbound).collect();
-        dst.insert("inbounds".into(), Value::Array(translated));
-    }
-
-    // Outbounds
-    let mut has_reject_outbound = false;
-    let mut outbounds_out = Vec::new();
-    if let Some(Value::Array(outbounds)) = src.remove("outbounds") {
-        for ob in outbounds {
-            let tob = translate_outbound(ob);
-            if tob.get("tag").and_then(Value::as_str) == Some("block") {
-                has_reject_outbound = true;
-            }
-            outbounds_out.push(tob);
-        }
-    }
-
-    // Route -> routing
-    let mut needs_block = false;
-    if let Some(Value::Object(route)) = src.remove("route") {
-        let mut rules_out = Vec::new();
-        if let Some(Value::Array(rules)) = route.get("rules").cloned() {
-            for r in rules {
-                if let Some((xr, used_block)) = translate_route_rule(r) {
-                    needs_block |= used_block;
-                    rules_out.push(xr);
-                }
-            }
-        }
-        if let Some(final_tag) = route.get("final").and_then(Value::as_str)
-            && !final_tag.is_empty()
-        {
-            rules_out.push(json!({
-                "type": "field",
-                "network": "tcp,udp",
-                "outboundTag": final_tag,
-            }));
-        }
-        dst.insert("routing".into(), json!({"rules": rules_out}));
-    }
-
-    if needs_block && !has_reject_outbound {
-        outbounds_out.push(json!({
-            "tag": "block",
-            "protocol": "blackhole",
-            "settings": {},
-        }));
-    }
-    if !outbounds_out.is_empty() {
-        dst.insert("outbounds".into(), Value::Array(outbounds_out));
-    }
-
-    // DNS
-    if let Some(Value::Object(dns)) = src.remove("dns") {
-        let mut servers_out = Vec::new();
-        if let Some(Value::Array(servers)) = dns.get("servers").cloned() {
-            for s in servers {
-                if let Some(addr) = s.get("address").and_then(Value::as_str) {
-                    let mapped = match addr {
-                        "local" | "rcode://success" => "localhost",
-                        other => other,
-                    };
-                    servers_out.push(Value::String(mapped.to_owned()));
-                }
-            }
-        }
-        if !servers_out.is_empty() {
-            dst.insert("dns".into(), json!({"servers": servers_out}));
-        }
-    }
-
-    // Preserve any standard Xray keys passed alongside sing-box fields.
-    for (k, v) in src {
-        dst.entry(k).or_insert(v);
-    }
-
-    Value::Object(dst)
+/// Parse one document for protobuf encoding, checking that the input can be translated.
+pub fn parse_conversion_input(value: Value) -> Result<Config> {
+    validate(&import(value, true)?)
 }
 
-fn translate_inbound(val: Value) -> Value {
-    let Some(mut obj) = val.as_object().cloned() else {
-        return val;
-    };
-    if obj.contains_key("protocol") && !obj.contains_key("type") {
-        return Value::Object(obj);
-    }
-
-    let raw_type = obj
-        .remove("type")
-        .and_then(|v| v.as_str().map(str::to_ascii_lowercase))
-        .unwrap_or_default();
-    let tag = obj.remove("tag").unwrap_or_else(|| Value::String(String::new()));
-    let listen = obj.remove("listen");
-    let port = obj.remove("listen_port").or_else(|| obj.remove("port"));
-    let sniff = obj.remove("sniff").and_then(|v| v.as_bool()).unwrap_or(false);
-    let transport = obj.remove("transport");
-
-    let mut out = Map::new();
-    out.insert("tag".into(), tag);
-    if let Some(l) = listen {
-        out.insert("listen".into(), l);
-    }
-    if let Some(p) = port {
-        out.insert("port".into(), p);
-    }
-    if sniff {
-        out.insert(
-            "sniffing".into(),
-            json!({"enabled": true, "destOverride": ["http", "tls", "quic"]}),
-        );
-    }
-
-    let protocol = match raw_type.as_str() {
-        "direct" => "dokodemo-door",
-        "hysteria2" => {
-            obj.insert("version".into(), json!(2));
-            "hysteria"
-        }
-        "hysteria" => {
-            obj.entry("version").or_insert_with(|| json!(1));
-            "hysteria"
-        }
-        other => other,
-    };
-    out.insert("protocol".into(), Value::String(protocol.into()));
-
-    // Translate sing-box direct/redirect/tproxy fields cleanly.
-    if matches!(raw_type.as_str(), "direct" | "redirect" | "tproxy") {
-        if let Some(addr) = obj.remove("override_address") {
-            obj.insert("address".into(), addr);
-        }
-        if let Some(p) = obj.remove("override_port") {
-            obj.insert("port".into(), p);
-        }
-        if matches!(raw_type.as_str(), "redirect" | "tproxy") {
-            obj.insert("followRedirect".into(), Value::Bool(true));
-            obj.entry("network")
-                .or_insert_with(|| Value::String("tcp,udp".into()));
-            out.insert(
-                "streamSettings".into(),
-                json!({"sockopt": {"tproxy": raw_type}}),
-            );
-        }
-    }
-
-    // Translate sing-box TUN inbound fields.
-    if raw_type == "tun" {
-        if let Some(name) = obj.remove("interface_name") {
-            obj.insert("name".into(), name);
-        }
-        if let Some(addr) = obj.remove("inet4_address").or_else(|| obj.remove("address")) {
-            obj.insert("address".into(), addr);
-        }
-    }
-
-    // Translate sing-box mixed/socks users.
-    if matches!(raw_type.as_str(), "mixed" | "socks") {
-        obj.entry("udp").or_insert(Value::Bool(true));
-        if let Some(Value::Array(users)) = obj.remove("users")
-            && !users.is_empty()
-        {
-            let accts: Vec<Value> = users
-                .into_iter()
-                .map(|u| {
-                    json!({
-                        "user": u.get("username").and_then(Value::as_str).unwrap_or(""),
-                        "pass": u.get("password").and_then(Value::as_str).unwrap_or(""),
-                    })
-                })
-                .collect();
-            obj.insert("auth".into(), Value::String("password".into()));
-            obj.insert("accounts".into(), Value::Array(accts));
-        }
-    }
-
-    // Translate sing-box transport -> streamSettings if present and not already set.
-    if let Some(tr) = transport
-        && !out.contains_key("streamSettings")
-    {
-        out.insert("streamSettings".into(), translate_transport(tr, obj.get("tls")));
-    }
-
-    out.insert("settings".into(), Value::Object(obj));
-    Value::Object(out)
+/// Normalize a mixed document into one native xray-rs config, keeping extension settings.
+pub fn to_native(value: Value) -> Result<Value> {
+    let value = import(value, true)?;
+    validate(&value)?;
+    Ok(value)
 }
 
-fn translate_outbound(val: Value) -> Value {
-    let Some(mut obj) = val.as_object().cloned() else {
-        return val;
-    };
-    if obj.contains_key("protocol") && !obj.contains_key("type") {
-        return Value::Object(obj);
-    }
-
-    let raw_type = obj
-        .remove("type")
-        .and_then(|v| v.as_str().map(str::to_ascii_lowercase))
-        .unwrap_or_default();
-    let tag = obj.remove("tag").unwrap_or_else(|| Value::String(String::new()));
-    let detour = obj.remove("detour").and_then(|v| v.as_str().map(str::to_owned));
-    let transport = obj.remove("transport");
-
-    let mut out = Map::new();
-    out.insert("tag".into(), tag);
-
-    let protocol = match raw_type.as_str() {
-        "direct" => {
-            obj.entry("firewall")
-                .or_insert_with(|| json!([{"action": "allow"}]));
-            "freedom"
-        }
-        "block" => "blackhole",
-        "auto-selector" | "autoselector" => "urltest",
-        "hysteria2" => {
-            obj.insert("version".into(), json!(2));
-            "hysteria"
-        }
-        "hysteria" => {
-            obj.entry("version").or_insert_with(|| json!(1));
-            "hysteria"
-        }
-        other => other,
-    };
-    out.insert("protocol".into(), Value::String(protocol.into()));
-
-    if let Some(srv) = obj.remove("server") {
-        obj.insert("address".into(), srv);
-    }
-    if let Some(port) = obj.remove("server_port") {
-        obj.insert("port".into(), port);
-    }
-    if let Some(uuid) = obj.remove("uuid")
-        && matches!(raw_type.as_str(), "vless" | "vmess")
-    {
-        obj.insert("id".into(), uuid);
-    }
-
-    // WireGuard sing-box flat fields -> Xray wireguard outbound fields.
-    if raw_type == "wireguard" {
-        if let Some(priv_key) = obj.remove("private_key") {
-            obj.insert("secretKey".into(), priv_key);
-        }
-        if let Some(local_addr) = obj.remove("local_address") {
-            obj.insert("address".into(), local_addr);
-        }
-        if let Some(peer_pub) = obj.remove("peer_public_key") {
-            let endpoint = format!(
-                "{}:{}",
-                obj.get("address").and_then(Value::as_str).unwrap_or("127.0.0.1"),
-                obj.get("port").and_then(Value::as_u64).unwrap_or(51820)
-            );
-            obj.insert(
-                "peers".into(),
-                json!([{"publicKey": peer_pub, "endpoint": endpoint}]),
-            );
-        }
-    }
-
-    // Stream settings (transport + detour -> dialerProxy)
-    let mut stream = if let Some(tr) = transport {
-        translate_transport(tr, obj.get("tls"))
-    } else if matches!(raw_type.as_str(), "vless" | "vmess" | "trojan")
-        && let Some(tls) = obj.get("tls")
-        && tls.get("enabled").and_then(Value::as_bool).unwrap_or(false)
-    {
-        translate_transport(json!({"type": "raw"}), Some(tls))
-    } else {
-        Value::Null
-    };
-    if let Some(proxy_tag) = detour {
-        if !stream.is_object() {
-            stream = json!({});
-        }
-        stream
-            .as_object_mut()
-            .unwrap()
-            .insert("sockopt".into(), json!({"dialerProxy": proxy_tag}));
-    }
-    if stream.is_object() {
-        out.insert("streamSettings".into(), stream);
-    }
-
-    out.insert("settings".into(), Value::Object(obj));
-    Value::Object(out)
-}
-
-fn translate_transport(tr: Value, tls: Option<&Value>) -> Value {
-    let mut stream = Map::new();
-    if let Some(tobj) = tr.as_object() {
-        let kind = tobj
-            .get("type")
-            .and_then(Value::as_str)
-            .unwrap_or("raw")
-            .to_ascii_lowercase();
-        stream.insert("network".into(), Value::String(kind.clone()));
-        match kind.as_str() {
-            "ws" => {
-                let mut ws = Map::new();
-                if let Some(p) = tobj.get("path") {
-                    ws.insert("path".into(), p.clone());
-                }
-                if let Some(h) = tobj.get("headers") {
-                    ws.insert("headers".into(), h.clone());
-                }
-                stream.insert("wsSettings".into(), Value::Object(ws));
+/// Export to stock Go Xray, not to the superset understood by xray-rs.
+pub fn to_xray(value: Value) -> Result<Value> {
+    let mut root = object(import(value, true)?, "config")?;
+    root.remove("$schema");
+    check_keys(
+        &root,
+        &[
+            "log",
+            "inbounds",
+            "outbounds",
+            "routing",
+            "dns",
+            "policy",
+            "api",
+            "metrics",
+            "stats",
+            "fakeDns",
+            "fakeDNS",
+            "fakedns",
+            "observatory",
+            "burstObservatory",
+            "env",
+            "version",
+            "geodata",
+            "transport",
+        ],
+    )?;
+    handlers(&mut root, |mut handler, inbound| {
+        let kind = take_name(&mut handler, "protocol")?;
+        let name = match kind.as_str() {
+            "shadowsocks_2022" | "shadowsocks-2022" => "shadowsocks",
+            "hysteria2" => "hysteria",
+            "redirect" | "tproxy" if inbound => "dokodemo-door",
+            "direct" if !inbound => "freedom",
+            "block" if !inbound => "blackhole",
+            "socks" | "http" | "trojan" | "vmess" | "vless" | "masque" | "shadowsocks" => &kind,
+            "mixed" | "tun" | "tunnel" | "dokodemo-door" if inbound => &kind,
+            "dns" | "loopback" | "freedom" | "blackhole" if !inbound => &kind,
+            "wireguard" => {
+                let mut settings = take_object(&mut handler, "settings")?;
+                wireguard::standard(&mut settings)?;
+                check_keys(
+                    &settings,
+                    &[
+                        "secretKey",
+                        "address",
+                        "peers",
+                        "noKernelTun",
+                        "mtu",
+                        "reserved",
+                        "remoteDNS",
+                    ],
+                )?;
+                handler.insert("settings".into(), Value::Object(settings));
+                "wireguard"
             }
-            "grpc" => {
-                let mut g = Map::new();
-                if let Some(s) = tobj.get("service_name") {
-                    g.insert("serviceName".into(), s.clone());
-                }
-                stream.insert("grpcSettings".into(), Value::Object(g));
+            "hysteria" if handler.get("settings").is_some_and(|s| s["version"] == 1) => {
+                return Err(unsupported("Hysteria v1"));
             }
-            "httpupgrade" => {
-                let mut hu = Map::new();
-                if let Some(p) = tobj.get("path") {
-                    hu.insert("path".into(), p.clone());
-                }
-                if let Some(h) = tobj.get("host") {
-                    hu.insert("host".into(), h.clone());
-                }
-                stream.insert("httpupgradeSettings".into(), Value::Object(hu));
-            }
-            _ => {}
-        }
-    }
-    if let Some(tls_obj) = tls.and_then(Value::as_object)
-        && tls_obj.get("enabled").and_then(Value::as_bool).unwrap_or(false)
-    {
-        stream.insert("security".into(), Value::String("tls".into()));
-        let mut t = Map::new();
-        if let Some(sni) = tls_obj.get("server_name") {
-            t.insert("serverName".into(), sni.clone());
-        }
-        if let Some(insec) = tls_obj.get("insecure") {
-            t.insert("allowInsecure".into(), insec.clone());
-        }
-        if let Some(alpn) = tls_obj.get("alpn") {
-            t.insert("alpn".into(), alpn.clone());
-        }
-        stream.insert("tlsSettings".into(), Value::Object(t));
-    }
-    Value::Object(stream)
-}
-
-fn as_str_vec(val: Option<&Value>) -> Vec<String> {
-    match val {
-        Some(Value::String(s)) => vec![s.clone()],
-        Some(Value::Array(arr)) => arr
-            .iter()
-            .filter_map(|v| v.as_str().map(str::to_owned))
-            .collect(),
-        _ => Vec::new(),
-    }
-}
-
-fn translate_route_rule(val: Value) -> Option<(Value, bool)> {
-    let obj = val.as_object()?;
-    let mut rule = Map::new();
-    rule.insert("type".into(), Value::String("field".into()));
-
-    let mut domains = Vec::new();
-    for d in as_str_vec(obj.get("domain")) {
-        domains.push(format!("full:{d}"));
-    }
-    for d in as_str_vec(obj.get("domain_suffix")) {
-        domains.push(format!("domain:{}", d.trim_start_matches('.')));
-    }
-    for d in as_str_vec(obj.get("domain_keyword")) {
-        domains.push(d);
-    }
-    for d in as_str_vec(obj.get("domain_regex")) {
-        domains.push(format!("regexp:{d}"));
-    }
-    if !domains.is_empty() {
-        rule.insert(
-            "domain".into(),
-            Value::Array(domains.into_iter().map(Value::String).collect()),
-        );
-    }
-
-    let ips = as_str_vec(obj.get("ip_cidr"));
-    if !ips.is_empty() {
-        rule.insert(
-            "ip".into(),
-            Value::Array(ips.into_iter().map(Value::String).collect()),
-        );
-    }
-
-    let inbounds = as_str_vec(obj.get("inbound"));
-    if !inbounds.is_empty() {
-        rule.insert(
-            "inboundTag".into(),
-            Value::Array(inbounds.into_iter().map(Value::String).collect()),
-        );
-    }
-
-    let protos = as_str_vec(obj.get("protocol"));
-    if !protos.is_empty() {
-        rule.insert(
-            "protocol".into(),
-            Value::Array(protos.into_iter().map(Value::String).collect()),
-        );
-    }
-
-    if let Some(net) = obj.get("network").and_then(Value::as_str) {
-        rule.insert("network".into(), Value::String(net.to_owned()));
-    }
-
-    if let Some(port) = obj.get("port") {
-        let pstr = match port {
-            Value::Number(n) => n.to_string(),
-            Value::Array(arr) => arr
-                .iter()
-                .filter_map(|v| v.as_u64().map(|n| n.to_string()))
-                .collect::<Vec<_>>()
-                .join(","),
-            Value::String(s) => s.clone(),
-            _ => String::new(),
+            "hysteria" => "hysteria",
+            _ => return Err(unsupported(&format!("protocol {kind} for stock Xray"))),
         };
-        if !pstr.is_empty() {
-            rule.insert("port".into(), Value::String(pstr));
+        handler.insert("protocol".into(), json!(name));
+        Ok(handler)
+    })?;
+    let value = Value::Object(root);
+    validate(&value)?;
+    Ok(value)
+}
+
+/// Export an Xray-style document. Do not silently drop native-only options.
+pub fn to_singbox(value: Value) -> Result<Value> {
+    let mut root = object(import(value, true)?, "config")?;
+    root.remove("$schema");
+    check_keys(
+        &root,
+        &[
+            "inbounds",
+            "outbounds",
+            "routing",
+            "dns",
+            "log",
+            "experimental",
+        ],
+    )?;
+    if let Some(exp) = root.get("experimental") {
+        check_keys(
+            exp.as_object().ok_or_else(|| unsupported("experimental"))?,
+            &["clash_api"],
+        )?;
+    }
+    routing::export(&mut root)?;
+    wireguard::export_endpoints(&mut root)?;
+    handlers(&mut root, export_handler)?;
+    Ok(Value::Object(root))
+}
+
+fn stream_tls(kind: &str) -> bool {
+    matches!(
+        kind,
+        "vless" | "vmess" | "trojan" | "http" | "socks" | "mixed" | "hysteria2"
+    )
+}
+
+fn import_handler(mut fields: Obj, inbound: bool, strict: bool) -> Result<Obj> {
+    if fields.contains_key("protocol") && !fields.contains_key("type") {
+        return Ok(fields);
+    }
+    if fields.contains_key("settings") {
+        return Err(XrayError::Config(
+            "use protocol with settings, or type with flat fields".into(),
+        ));
+    }
+    let kind = take_name(&mut fields, "type")?;
+    let mut out = Obj::new();
+    if let Some(tag) = fields.remove("tag") {
+        out.insert("tag".into(), tag);
+    }
+    if inbound {
+        if let Some(listen) = fields.remove("listen") {
+            out.insert("listen".into(), listen);
+        }
+        if let Some(port) = fields
+            .remove("listen_port")
+            .or_else(|| fields.remove("port"))
+        {
+            out.insert("port".into(), port);
+        }
+        let override_dest = fields.remove("sniff_override_destination");
+        if fields.remove("sniff") == Some(Value::Bool(true)) {
+            out.insert("sniffing".into(), json!({"enabled":true,"destOverride":["http","tls","quic"],"routeOnly":override_dest != Some(Value::Bool(true))}));
+        }
+    } else {
+        for key in ["inet4_bind_address", "inet6_bind_address"] {
+            if let Some(address) = fields.remove(key) {
+                insert(&mut out, "sendThrough", address)?;
+            }
         }
     }
-
-    let mut used_block = false;
-    if obj.get("action").and_then(Value::as_str) == Some("reject") {
-        rule.insert("outboundTag".into(), Value::String("block".into()));
-        used_block = true;
+    let native_transport = if fields.get("transport").is_some_and(Value::is_string) {
+        fields.remove("transport")
     } else {
-        let out = obj.get("outbound").and_then(Value::as_str)?;
-        rule.insert("outboundTag".into(), Value::String(out.to_owned()));
+        None
+    };
+    if strict
+        && fields.contains_key("transport")
+        && !matches!(kind.as_str(), "vless" | "vmess" | "trojan")
+    {
+        return Err(unsupported("transport"));
     }
+    let native_tls = if stream_tls(&kind) {
+        None
+    } else {
+        fields.remove("tls")
+    };
+    let mut stream = stream::import(&mut fields, inbound, strict)?;
+    if let Some(transport) = native_transport {
+        fields.insert("transport".into(), transport);
+    }
+    if let Some(tls) = native_tls {
+        fields.insert("tls".into(), tls);
+    }
+    if kind == "hysteria2" {
+        stream.insert("network".into(), json!("hysteria"));
+        let mut hy = json!({"version":2});
+        if !inbound && let Some(auth) = fields.remove("password") {
+            hy["auth"] = auth;
+        }
+        stream.insert("hysteriaSettings".into(), hy);
+    }
+    if inbound && matches!(kind.as_str(), "redirect" | "tproxy") {
+        insert(&mut stream, "sockopt", json!({"tproxy": kind}))?;
+    }
+    let protocol = if kind == "wireguard" && !inbound {
+        wireguard::import_settings(&mut fields, false)?;
+        kind
+    } else {
+        protocol::import(&kind, inbound, &mut fields, strict)?
+    };
+    if !stream.is_empty() {
+        out.insert("streamSettings".into(), Value::Object(stream));
+    }
+    out.insert("protocol".into(), Value::String(protocol));
+    out.insert("settings".into(), Value::Object(fields));
+    Ok(out)
+}
 
-    Some((Value::Object(rule), used_block))
+fn export_handler(mut handler: Obj, inbound: bool) -> Result<Obj> {
+    let mut protocol = take_name(&mut handler, "protocol")?;
+    if matches!(protocol.as_str(), "awg" | "amneziawg") {
+        return Err(unsupported(&format!("protocol {protocol} for sing-box")));
+    }
+    let mut fields = take_object(&mut handler, "settings")?;
+    let mut stream = take_object(&mut handler, "streamSettings")?;
+    if inbound
+        && matches!(
+            protocol.as_str(),
+            "dokodemo-door" | "tunnel" | "tproxy" | "redirect"
+        )
+        && let Some(sockopt) = stream.get_mut("sockopt").and_then(Value::as_object_mut)
+        && let Some(mode) = sockopt.remove("tproxy")
+    {
+        protocol = match mode.as_str() {
+            Some(name @ ("tproxy" | "redirect")) => name.into(),
+            Some("off" | "") => protocol,
+            _ => return Err(unsupported("sockopt.tproxy")),
+        };
+        if sockopt.is_empty() {
+            stream.remove("sockopt");
+        }
+    }
+    let kind = protocol::export(&protocol, inbound, &mut fields)?;
+    if kind == "hysteria2" {
+        if stream.remove("network").is_some_and(|v| v != "hysteria") {
+            return Err(unsupported("network"));
+        }
+        let mut hy = take_object(&mut stream, "hysteriaSettings")?;
+        if hy.remove("version").is_some_and(|v| v != 2) {
+            return Err(unsupported("hysteriaSettings.version"));
+        }
+        if !inbound && let Some(auth) = hy.remove("auth") {
+            insert(&mut fields, "password", auth)?;
+        }
+        check_keys(&hy, &[])?;
+    }
+    for (key, value) in stream::export(stream, inbound)? {
+        if (key == "tls" && !stream_tls(&kind))
+            || (key == "transport" && !matches!(kind.as_str(), "vless" | "vmess" | "trojan"))
+        {
+            return Err(unsupported(&key));
+        }
+        insert(&mut fields, &key, value)?;
+    }
+    insert(&mut fields, "type", Value::String(kind))?;
+    if let Some(tag) = handler.remove("tag") {
+        insert(&mut fields, "tag", tag)?;
+    }
+    if inbound {
+        if let Some(listen) = handler.remove("listen") {
+            insert(&mut fields, "listen", listen)?;
+        }
+        if let Some(port) = handler.remove("port") {
+            let port = port
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+                .or_else(|| port.as_str()?.parse::<u16>().ok())
+                .ok_or_else(|| unsupported("port range"))?;
+            insert(&mut fields, "listen_port", json!(port))?;
+        }
+        let mut sniff = take_object(&mut handler, "sniffing")?;
+        if sniff.remove("enabled") == Some(Value::Bool(true)) {
+            if let Some(dest) = sniff.remove("destOverride")
+                && dest != json!(["http", "tls", "quic"])
+            {
+                return Err(unsupported("sniffing.destOverride"));
+            }
+            fields.insert("sniff".into(), Value::Bool(true));
+            fields.insert(
+                "sniff_override_destination".into(),
+                Value::Bool(sniff.remove("routeOnly") != Some(Value::Bool(true))),
+            );
+            check_keys(&sniff, &[])?;
+        }
+    } else {
+        if let Some(ip) = handler.remove("sendThrough") {
+            let addr = ip
+                .as_str()
+                .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+                .ok_or_else(|| unsupported("sendThrough"))?;
+            insert(
+                &mut fields,
+                if addr.is_ipv4() {
+                    "inet4_bind_address"
+                } else {
+                    "inet6_bind_address"
+                },
+                ip,
+            )?;
+        }
+        if let Some(strategy) = handler.remove("targetStrategy")
+            && !strategy
+                .as_str()
+                .is_some_and(|s| s.is_empty() || s.eq_ignore_ascii_case("asis"))
+        {
+            return Err(unsupported("targetStrategy"));
+        }
+        if handler
+            .get("mux")
+            .is_some_and(|mux| mux["enabled"] == false)
+        {
+            handler.remove("mux");
+        }
+    }
+    check_keys(&handler, &[])?;
+    Ok(fields)
 }

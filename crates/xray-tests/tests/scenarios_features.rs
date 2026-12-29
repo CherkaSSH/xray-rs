@@ -1166,15 +1166,23 @@ async fn test_amneziawg_3_1_tcp_and_udp() -> Result<()> {
             named_dokodemo("tcp6", tcp6_port, "[2001:db8::1]:7".parse()?, "tcp"),
             named_dokodemo("udp", udp_port, "192.0.2.1:7".parse()?, "udp"),
         ],
-        "outbounds": [{
-            "tag": "awg-out",
-            "protocol": "amneziawg",
-            "settings": client_settings,
-        }],
+        "outbounds": [
+            {"type": "block", "tag": "blocked"},
+            {"type": "selector", "tag": "vpn", "outbounds": ["awg-out", "blocked"]},
+            {"tag": "awg-out", "protocol": "amneziawg", "settings": client_settings}
+        ],
+        "routing": {"rules": [
+            {"type": "field", "network": "tcp,udp", "outboundTag": "vpn"}
+        ]},
     }));
 
     let server = start(&server_config).await?;
-    let client = start(&client_config).await?;
+    // Exercise a single mixed file. Missing the native rule or the sing-box
+    // selector would send traffic to the default blackhole instead of AWG.
+    let mut file = tempfile::Builder::new().suffix(".json").tempfile()?;
+    serde_json::to_writer(&mut file, &client_config)?;
+    let cfg = xray_config::load_config(&[file.path().to_owned()], None)?;
+    let client = RustInstanceHandle::from_config(cfg).await?;
     let result = bounded("AmneziaWG 3.1 TCP+UDP", async {
         let data4 = payload(32 * 1024, 71);
         let data6 = payload(16 * 1024, 72);
@@ -2996,7 +3004,7 @@ async fn test_singbox_config_selector_urltest_clash_api() -> Result<()> {
     });
 
     assert!(xray_config::is_singbox_json(&singbox_json));
-    let translated = xray_config::translate_if_singbox(singbox_json);
+    let translated = xray_config::translate_if_singbox(singbox_json)?;
     let instance = start(&translated).await?;
 
     let res = bounded("sing-box selector + urltest + clash_api", async {

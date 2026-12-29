@@ -143,12 +143,43 @@ xray-rs mlkem768
 xray-rs mldsa65
 xray-rs vlessenc
 
-# Convert between config formats (json / yaml / toml / pb)
-xray-rs convert -f json config.yaml
+# Normalize a mixed file, or export to another core
+xray-rs convert xray-rs -o native.json config.yaml
+xray-rs convert xray -o stock.json shared.json
+xray-rs convert sing-box -o sing.json shared.json
+
+# Change the file format
+xray-rs convert yaml native.json
+xray-rs convert toml -format json stdin:
+xray-rs convert pb -o shared.pb shared.json
+xray-rs convert json shared.pb
 
 # Query live gRPC Commander API
 xray-rs api statsquery -s 127.0.0.1:10085
 ```
+
+### Use several VPNs in one file
+
+Mix native `protocol` plus `settings` entries with flat sing-box `type` entries in the same `inbounds` and `outbounds` arrays. Give each a unique tag. Use either `routing` or `route` for the whole file. In the full build, a `selector` can switch between VPNs by tag through the Clash API.
+
+```json
+{
+  "inbounds": [
+    {"type": "mixed", "tag": "local", "listen": "127.0.0.1", "listen_port": 1080}
+  ],
+  "outbounds": [
+    {"type": "selector", "tag": "vpn", "outbounds": ["office", "backup"]},
+    {"protocol": "socks", "tag": "office", "settings": {"address": "127.0.0.1", "port": 1081}},
+    {"type": "http", "tag": "backup", "server": "127.0.0.1", "server_port": 1082}
+  ],
+  "route": {"final": "vpn"},
+  "experimental": {"clash_api": {"external_controller": "127.0.0.1:9090"}}
+}
+```
+
+Replace either proxy with any native VPN outbound, including the AmneziaWG example below, and use its tag in `outbounds` on the selector. `convert xray-rs` keeps native extensions. `convert xray` targets stock Xray, and `convert sing-box` targets sing-box. A setting without a translation, such as AWG padding or a keepalive range, causes an error instead of exporting plain WireGuard. Standard WireGuard exports as a sing-box endpoint.
+
+Text conversions read one JSON, JSONC, YAML, TOML or protobuf document. Use `-format` for input without a matching extension and `-o` to write a file instead of stdout. `convert json` still decodes Xray typed messages. Protobuf supports only protocols and settings with a protobuf representation.
 
 ## Configuration Examples
 

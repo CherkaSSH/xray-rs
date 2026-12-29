@@ -181,29 +181,19 @@ fn read_config(path: &Path, strict: bool, requested: RequestedFormat) -> XResult
             if let Ok(val) = serde_json::from_slice::<Value>(&data)
                 && crate::singbox::is_singbox_json(&val)
             {
-                let translated = crate::singbox::translate_if_singbox(val);
+                let translated = crate::singbox::translate_if_singbox(val)
+                    .map_err(|e| file_error(path, e))?;
                 return serde_json::from_value::<Config>(translated)
                     .map_err(|e| file_error(path, e));
             }
             serde_json::from_slice::<Config>(&data).map_err(|e| file_error(path, e))
         }
         #[cfg(feature = "extra-formats")]
-        Format::Yaml => {
-            let text = std::str::from_utf8(&data)
-                .map_err(|e| file_error(path, format!("invalid UTF-8: {e}")))?;
-            let value: Value = serde_yaml_ng::from_str(text).map_err(|e| file_error(path, e))?;
-            let bytes = serde_json::to_vec(&value).map_err(|e| file_error(path, e))?;
-            serde_json::from_slice(&bytes).map_err(|e| file_error(path, e))
-        }
-        #[cfg(feature = "extra-formats")]
-        Format::Toml => {
-            let text = std::str::from_utf8(&data)
-                .map_err(|e| file_error(path, format!("invalid UTF-8: {e}")))?;
-            // Convert through JSON bytes so Config::deserialize is monomorphized
-            // for a single serde_json SliceRead deserializer.
-            let parsed: toml::Value = toml::from_str(text).map_err(|e| file_error(path, e))?;
-            let bytes = serde_json::to_vec(&parsed).map_err(|e| file_error(path, e))?;
-            serde_json::from_slice(&bytes).map_err(|e| file_error(path, e))
+        Format::Yaml | Format::Toml => {
+            let value = parse_document(data, format)
+                .and_then(crate::singbox::translate_if_singbox)
+                .map_err(|e| file_error(path, e))?;
+            serde_json::from_value(value).map_err(|e| file_error(path, e))
         }
         #[cfg(feature = "extra-formats")]
         Format::Protobuf => decode_protobuf_config(&data).map_err(|e| file_error(path, e)),
@@ -212,6 +202,56 @@ fn read_config(path: &Path, strict: bool, requested: RequestedFormat) -> XResult
             path,
             "config format disabled in minimal router build (use JSON)",
         )),
+    }
+}
+
+/// Decode a document for conversion, retaining explicitly set fields and
+/// avoiding serde defaults that aren't part of the input dialect.
+#[cfg(feature = "extra-formats")]
+pub fn decode_document(data: Vec<u8>, source: &str, format: &str) -> XResult<Value> {
+    parse_document(data, RequestedFormat::parse(format)?.for_path(Path::new(source)))
+}
+
+#[cfg(feature = "extra-formats")]
+fn parse_document(mut data: Vec<u8>, format: Format) -> XResult<Value> {
+    let invalid = |e: String| XrayError::Config(e);
+    match format {
+        Format::Json => {
+            clean_jsonc(&mut data);
+            serde_json::from_slice(&data).map_err(|e| invalid(e.to_string()))
+        }
+        Format::Yaml => serde_yaml_ng::from_slice(&data).map_err(|e| invalid(e.to_string())),
+        Format::Toml => {
+            let text = std::str::from_utf8(&data).map_err(|e| invalid(e.to_string()))?;
+            let parsed: toml::Value = toml::from_str(text).map_err(|e| invalid(e.to_string()))?;
+            serde_json::to_value(parsed).map_err(|e| invalid(e.to_string()))
+        }
+        Format::Protobuf => {
+            let config = decode_protobuf_config(&data)?;
+            let mut value = serde_json::to_value(&config).map_err(|e| invalid(e.to_string()))?;
+            // Empty sections like stats enable an app even without any fields.
+            if let Some(root) = value.as_object_mut() {
+                root.retain(|_, v| !v.is_null());
+                if config.Env.is_empty() { root.remove("env"); }
+                for name in ["inbounds", "outbounds", "routing", "dns"] {
+                    if let Some(section) = root.get_mut(name) {
+                        *section = pb::prune_json(section.take());
+                    }
+                }
+            }
+            Ok(value)
+        }
+    }
+}
+
+/// Encode a converted text document using the selected serialization.
+#[cfg(feature = "extra-formats")]
+pub fn encode_document(value: &Value, format: &str) -> XResult<String> {
+    match RequestedFormat::parse(format)? {
+        RequestedFormat::Yaml => serde_yaml_ng::to_string(value).map_err(|e| XrayError::Config(e.to_string())),
+        RequestedFormat::Toml => toml::to_string_pretty(value).map_err(|e| XrayError::Config(e.to_string())),
+        RequestedFormat::Json => serde_json::to_string_pretty(value).map_err(|e| XrayError::Config(e.to_string())),
+        _ => Err(XrayError::Config("expected a text config format".into())),
     }
 }
 
@@ -484,7 +524,8 @@ fn merge(base: &mut Config, other: Config, tail: bool) {
         Observatory,
         BurstObservatory,
         Version,
-        Geodata
+        Geodata,
+        Experimental
     );
     base.Env.extend(other.Env);
     for inbound in other.InboundConfigs {
@@ -8679,7 +8720,7 @@ mod pb {
         }
     }
 
-    fn prune_json(value: Value) -> Value {
+    pub(super) fn prune_json(value: Value) -> Value {
         match value {
             Value::Object(map) => {
                 let mut out = Map::new();

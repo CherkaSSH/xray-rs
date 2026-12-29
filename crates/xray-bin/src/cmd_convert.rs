@@ -9,7 +9,8 @@ use serde::Deserialize;
 use serde_json::Value;
 use xray_app::commander::proto::TypedMessage;
 use xray_config::loader::{
-    decode_protobuf_config, encode_protobuf_config, load_config_with_format, read_config_async,
+    decode_document, decode_protobuf_config, encode_document, encode_protobuf_config,
+    load_config_with_format, read_config_async,
 };
 
 use crate::cmd_api::{format_json_response, typed_json_with_type};
@@ -19,12 +20,19 @@ use crate::cmd_utils::{
 };
 
 pub async fn cmd_convert(args: &[String]) -> Result<()> {
+    let args = if matches!(args.first().map(String::as_str), Some("-f" | "--format")) {
+        &args[1..]
+    } else {
+        args
+    };
     let Some((sub, rest)) = args.split_first() else {
         return Err(CliExit::usage(crate::group_usage_text("convert")));
     };
     match sub.as_str() {
-        "pb" => convert_pb(rest).await,
-        "json" => convert_json(rest).await,
+        "pb" | "protobuf" => convert_pb(rest).await,
+        "json" | "xray-rs" | "xray" | "singbox" | "sing-box" | "yaml" | "yml" | "toml" => {
+            convert_text(sub, rest).await
+        }
         "help" => crate::group_help("convert", rest),
         other => Err(unknown_command(&format!("convert {other}"), " convert")),
     }
@@ -38,40 +46,94 @@ struct TypedMessageJson {
     value: String,
 }
 
-async fn convert_json(args: &[String]) -> Result<()> {
-    let usage = format!("{EXEC_NAME} convert json [-type] [stdin:] [typedMessage file]");
+async fn convert_text(target: &str, args: &[String]) -> Result<()> {
+    let command = format!("convert {target}");
+    let usage = format!("{EXEC_NAME} {command} [-format input-format] [-o output] <file | stdin:>");
     let mut inject_type = false;
     let mut input = None;
+    let mut output = None;
+    let mut format = "auto".to_owned();
     let mut parser = GoFlagParser::new(args);
-    loop {
-        match parser.next() {
-            Some(FlagToken::Flag { name, inline }) if matches!(name, "t" | "type") => {
-                inject_type = bool_flag(inline, name)
-                    .map_err(|message| usage_error(&usage, "convert json", Some(&message)))?;
+    while let Some(token) = parser.next() {
+        let bad_flag = |message: String| usage_error(&usage, &command, Some(&message));
+        match token {
+            FlagToken::Flag {
+                name: name @ ("t" | "type"),
+                inline,
+            } if target == "json" => {
+                inject_type = bool_flag(inline, name).map_err(bad_flag)?;
             }
-            Some(FlagToken::Flag {
+            FlagToken::Flag {
+                name: name @ ("o" | "out"),
+                inline,
+            } => {
+                output = Some(parser.value(inline, name).map_err(bad_flag)?);
+            }
+            FlagToken::Flag {
+                name: name @ ("f" | "format"),
+                inline,
+            } => {
+                format = parser.value(inline, name).map_err(bad_flag)?;
+            }
+            FlagToken::Flag {
                 name: "h" | "help", ..
-            }) => {
-                return Err(usage_error(&usage, "convert json", None));
+            } => return Err(usage_error(&usage, &command, None)),
+            FlagToken::Flag { name, .. } => {
+                return Err(bad_flag(format!("flag provided but not defined: -{name}")));
             }
-            Some(FlagToken::Flag { name, .. }) => {
-                let message = format!("flag provided but not defined: -{name}");
-                return Err(usage_error(&usage, "convert json", Some(&message)));
+            FlagToken::Positional(value) => {
+                if input.replace(value).is_some() {
+                    return Err(CliExit::fatal("expected one input document"));
+                }
             }
-            Some(FlagToken::Positional(value)) => {
-                input = Some(value.to_owned());
-                break;
-            }
-            None => break,
         }
     }
-    let Some(source) = input else {
-        return Err(CliExit::fatal("empty input list"));
-    };
-    let bytes = read_config_async(&source)
+    let source = input.ok_or_else(|| CliExit::fatal("empty input list"))?;
+    let bytes = read_config_async(source)
         .await
-        .map_err(|error| CliExit::fatal(format!("failed to load config: {error}")))?;
-    let parsed: TypedMessageJson = serde_json::from_slice(&bytes)
+        .map_err(|e| CliExit::fatal(format!("failed to load config: {e}")))?;
+    let value = decode_document(bytes, source, &format)
+        .map_err(|e| CliExit::fatal(format!("failed to unmarshal config: {e}")))?;
+    let text = if target == "json" && (value.get("value").is_some() || value.get("type").is_some())
+    {
+        typed_message_json(value, inject_type)?
+    } else {
+        if inject_type {
+            return Err(CliExit::fatal(
+                "-type requires a typedMessage, not a config",
+            ));
+        }
+        use xray_config::singbox::{to_native, to_singbox, to_xray};
+        let (document, encoding) = match target {
+            "singbox" | "sing-box" => (to_singbox(value)?, "json"),
+            "xray" => (to_xray(value)?, "json"),
+            "toml" | "yaml" | "yml" => (to_native(value)?, target),
+            _ => (to_native(value)?, "json"),
+        };
+        let mut text = encode_document(&document, encoding)?;
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text
+    };
+    match output.as_deref() {
+        None | Some("-") => std::io::stdout().lock().write_all(text.as_bytes())?,
+        Some(path) => {
+            if path == source {
+                return Err(CliExit::fatal("output must not overwrite the input config"));
+            }
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create(true).truncate(true);
+            #[cfg(unix)]
+            std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+            options.open(path)?.write_all(text.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+fn typed_message_json(document: Value, inject_type: bool) -> Result<String> {
+    let parsed: TypedMessageJson = serde_json::from_value(document)
         .map_err(|error| CliExit::fatal(format!("failed to unmarshal config: {error}")))?;
     let value = STANDARD
         .decode(parsed.value.as_bytes())
@@ -81,8 +143,7 @@ async fn convert_json(args: &[String]) -> Result<()> {
         value,
     };
     let json = typed_json_with_type(&message, inject_type);
-    print!("{}", format_json_response(&json)?);
-    Ok(())
+    format_json_response(&json)
 }
 
 async fn convert_pb(args: &[String]) -> Result<()> {
@@ -142,7 +203,7 @@ async fn convert_pb(args: &[String]) -> Result<()> {
 
     let mut formats = Vec::with_capacity(unnamed.len());
     for arg in &unnamed {
-        let format = if arg == "stdin:" {
+        let format = if arg == "stdin:" || arg == "-" {
             "json"
         } else {
             match config_format_from_name(arg) {
@@ -168,6 +229,10 @@ async fn convert_pb(args: &[String]) -> Result<()> {
             .map_err(|error| CliExit::fatal(format!("failed to load config: {error}")))?;
         decode_protobuf_config(&bytes)
             .map_err(|error| CliExit::fatal(format!("failed to load config: {error}")))?
+    } else if unnamed.len() == 1 {
+        let source = &unnamed[0];
+        let value = decode_document(read_config_async(source).await?, source, formats[0])?;
+        xray_config::singbox::parse_conversion_input(value)?
     } else {
         let sources: Vec<PathBuf> = unnamed.iter().map(PathBuf::from).collect();
         let (effective, _temps) = materialize_config_sources(&sources, "auto")
@@ -185,6 +250,11 @@ async fn convert_pb(args: &[String]) -> Result<()> {
     }
 
     if !opt_file.is_empty() {
+        if config.Experimental.is_some() || !config.Env.is_empty() {
+            return Err(CliExit::fatal(
+                "protobuf cannot represent experimental or env settings",
+            ));
+        }
         let bytes = encode_protobuf_config(&config)
             .map_err(|error| CliExit::fatal(format!("failed to marshal proto config: {error}")))?;
         let mut file = std::fs::File::create(&opt_file).map_err(|error| {

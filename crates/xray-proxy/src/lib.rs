@@ -1,16 +1,54 @@
+#[cfg(feature = "proto-tls-quic")]
+pub mod anytls;
 pub mod blackhole;
 pub mod dns;
+#[cfg(feature = "proto-dns-tunnels")]
+pub mod dns_tunnel;
 pub mod dokodemo;
+#[cfg(feature = "proto-s3-bypass")]
+pub mod fedarisha;
 pub mod freedom;
+#[cfg(feature = "singbox")]
+pub mod group;
 pub mod http;
 pub mod hysteria;
+#[cfg(feature = "proto-tls-quic")]
+pub mod hysteria1;
+#[cfg(feature = "proto-tls-quic")]
+pub mod juicity;
 pub mod loopback;
 pub mod masque;
+#[cfg(feature = "proto-tls-quic")]
+pub mod mieru;
+#[cfg(feature = "proto-tls-quic")]
+pub mod naive;
+#[cfg(feature = "proto-wg-obfs")]
+pub mod phobos;
+#[cfg(any(
+    feature = "proto-tls-quic",
+    feature = "proto-dns-tunnels",
+    feature = "proto-rtc-tunnels"
+))]
+pub(crate) mod quic_common;
+#[cfg(feature = "proto-rtc-tunnels")]
+pub mod rtc_tunnel;
 pub mod serve;
 pub mod shadowsocks;
 pub mod shadowsocks_2022;
+#[cfg(feature = "proto-tls-quic")]
+pub mod shadowtls;
+#[cfg(feature = "proto-tls-quic")]
+pub mod snell;
 pub mod socks;
+#[cfg(feature = "proto-tls-quic")]
+pub mod ssh;
+#[cfg(feature = "proto-tls-quic")]
+pub mod ssr;
 pub mod trojan;
+#[cfg(feature = "proto-tls-quic")]
+pub mod trusttunnel;
+#[cfg(feature = "proto-tls-quic")]
+pub mod tuic;
 pub mod tun;
 pub mod vless;
 pub mod vmess;

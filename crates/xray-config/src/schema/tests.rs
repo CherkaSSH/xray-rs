@@ -939,3 +939,281 @@ fn strict_api_geodata_finalmask_and_freedom_validation() {
         assert_eq!(sniff.DestOverride, [protocol]);
     }
 }
+
+#[test]
+fn amneziawg_3_1_schema_validation_and_protobuf_roundtrip() {
+    let secret = "11".repeat(32);
+    let peer_pub = "22".repeat(32);
+    let hp_key = "33".repeat(32);
+    let relay_key = "44".repeat(32);
+    let full_settings = json!({
+        "noKernelTun": true,
+        "secretKey": secret,
+        "address": ["10.0.0.2/32", "fd00::2/128"],
+        "mtu": 1280,
+        "jc": 4,
+        "jmin": 40,
+        "jmax": 70,
+        "s1": 15,
+        "s2": 18,
+        "s3": 20,
+        "s4": 24,
+        "h1": "100000-100999",
+        "h2": "200000-200999",
+        "h3": "300000-300999",
+        "h4": 400000,
+        "i1": "<b 0xdeadbeef><t><c><r 8><rc 4><rd 4>",
+        "i2": "<b 0xcafe><dz 2>",
+        "header_protection_key": hp_key,
+        "content_padding_addition": "16-64",
+        "rekey_after_time": "100-120",
+        "rekey_timeout": "4-6",
+        "reject_after_time": "170-180",
+        "keepalive_timeout": "8-12",
+        "max_handshake_attempts": "15-20",
+        "random_trailers": true,
+        "disable_cookies": true,
+        "peers": [{
+            "publicKey": peer_pub,
+            "endpoint": "127.0.0.1:51820",
+            "keepAlive": "20-30",
+            "allowedIPs": ["0.0.0.0/0", "::/0"],
+            "relay_key": relay_key,
+            "relay_path": "0102030405060708"
+        }]
+    });
+
+    for proto in ["wireguard", "amneziawg", "awg"] {
+        let out = outbound(proto, full_settings.clone());
+        out.validate().unwrap();
+        let inb = inbound(proto, full_settings.clone());
+        inb.validate().unwrap();
+    }
+
+    // CamelCase / PascalCase aliases also work.
+    let alias_cfg = outbound(
+        "amneziawg",
+        json!({
+            "secretKey": secret,
+            "Jc": 3,
+            "Jmin": 10,
+            "Jmax": 20,
+            "S1": 12,
+            "S2": 12,
+            "S3": 12,
+            "S4": 12,
+            "H1": 101,
+            "H2": "201-202",
+            "H3": 301,
+            "H4": 401,
+            "I1": "<b 0x0102><r 4>",
+            "headerProtectionKey": hp_key,
+            "contentPaddingAddition": "0-32",
+            "randomTrailers": true,
+            "disableCookies": false,
+            "peers": [{
+                "publicKey": peer_pub,
+                "endpoint": "127.0.0.1:51820",
+                "persistentKeepalive": "22-28",
+                "relayKey": relay_key,
+                "relayPath": "aabb"
+            }]
+        }),
+    );
+    alias_cfg.validate().unwrap();
+
+    // Protobuf roundtrip preserves all AWG 3.1 options.
+    let root = Config {
+        OutboundConfigs: vec![outbound("wireguard", full_settings)],
+        ..Default::default()
+    };
+    let pb = crate::loader::encode_protobuf_config(&root).unwrap();
+    let decoded = crate::loader::decode_protobuf_config(&pb).unwrap();
+    let wg: WireGuardConfig = decoded.OutboundConfigs[0].settings_as().unwrap();
+    assert_eq!(wg.Jc, Some(4));
+    assert_eq!(wg.Jmin, Some(40));
+    assert_eq!(wg.Jmax, Some(70));
+    assert_eq!((wg.S1, wg.S2, wg.S3, wg.S4), (Some(15), Some(18), Some(20), Some(24)));
+    assert_eq!(wg.H1, Some(AwgUintRange::new(100000, 100999)));
+    assert_eq!(wg.H4, Some(AwgUintRange::single(400000)));
+    assert_eq!(wg.I1, "<b 0xdeadbeef><t><c><r 8><rc 4><rd 4>");
+    assert_eq!(wg.HeaderProtectionKey, hp_key);
+    assert_eq!(wg.ContentPaddingAddition, Some(AwgUintRange::new(16, 64)));
+    assert_eq!(wg.RandomTrailers, Some(true));
+    assert_eq!(wg.DisableCookies, Some(true));
+    assert_eq!(wg.Peers[0].KeepAlive, Some(AwgUintRange::new(20, 30)));
+    assert_eq!(wg.Peers[0].RelayKey, relay_key);
+    assert_eq!(wg.Peers[0].RelayPath, "0102030405060708");
+
+    // Validation rejections:
+    // 1. jmin > jmax
+    assert!(
+        outbound(
+            "wireguard",
+            json!({"secretKey": secret, "jmin": 50, "jmax": 40, "peers": [{"publicKey": peer_pub}]})
+        )
+        .validate()
+        .is_err()
+    );
+    assert!(
+        outbound(
+            "wireguard",
+            json!({"secretKey": secret, "jmin": 10, "peers": [{"publicKey": peer_pub}]})
+        )
+        .validate()
+        .is_err()
+    );
+    // 2. Overlapping H1-H4 (including overlap with default H2=2)
+    assert!(
+        outbound(
+            "wireguard",
+            json!({"secretKey": secret, "h1": "1-2", "peers": [{"publicKey": peer_pub}]})
+        )
+        .validate()
+        .is_err()
+    );
+    assert!(
+        outbound(
+            "wireguard",
+            json!({"secretKey": secret, "h1": "100-200", "h2": "200-300", "peers": [{"publicKey": peer_pub}]})
+        )
+        .validate()
+        .is_err()
+    );
+    // 3. HeaderProtectionKey requires s1..s4 >= 12
+    assert!(
+        outbound(
+            "wireguard",
+            json!({"secretKey": secret, "s1": 12, "s2": 12, "s3": 11, "s4": 12, "header_protection_key": hp_key, "peers": [{"publicKey": peer_pub}]})
+        )
+        .validate()
+        .is_err()
+    );
+    // 4. Invalid I1 specs
+    for bad_i1 in ["<b 0x123>", "<unknown 5>", "<r 10", "<r -1>", "<b 0x00>\n"] {
+        assert!(
+            outbound(
+                "wireguard",
+                json!({"secretKey": secret, "i1": bad_i1, "peers": [{"publicKey": peer_pub}]})
+            )
+            .validate()
+            .is_err(),
+            "expected error for i1={bad_i1:?}"
+        );
+    }
+    // 5. Invalid relay_path (> 64 bytes or bad hex)
+    assert!(
+        outbound(
+            "wireguard",
+            json!({"secretKey": secret, "peers": [{"publicKey": peer_pub, "relay_path": "aa".repeat(65)}]})
+        )
+        .validate()
+        .is_err()
+    );
+    assert!(
+        outbound(
+            "wireguard",
+            json!({"secretKey": secret, "peers": [{"publicKey": peer_pub, "relay_path": "zz"}]})
+        )
+        .validate()
+        .is_err()
+    );
+}
+
+#[test]
+fn wg_obfs_and_phobos_schema_validation() {
+    let secret = "11".repeat(32);
+    let peer_pub = "22".repeat(32);
+    // Valid wg-obfuscator (STUN/MEDIA) and wgobfs
+    for obfs in [
+        json!({"type": "wg-obfuscator", "key": "secret", "masking": "stun", "max_dummy": 16}),
+        json!({"type": "phobos", "key": "secret", "masking": "media", "media_pt": 96, "media_clock": 30}),
+        json!({"type": "wgobfs", "key": "secret"}),
+    ] {
+        outbound(
+            "wireguard",
+            json!({"secretKey": secret, "peers": [{"publicKey": peer_pub}], "obfs": obfs}),
+        )
+        .validate()
+        .unwrap();
+    }
+    // Reject TLS masking on UDP WireGuard
+    assert!(
+        outbound(
+            "wireguard",
+            json!({"secretKey": secret, "peers": [{"publicKey": peer_pub}], "obfs": {"type": "phobos", "key": "k", "masking": "tls"}})
+        )
+        .validate()
+        .is_err()
+    );
+    // Reject combining obfs with AmneziaWG
+    assert!(
+        outbound(
+            "wireguard",
+            json!({"secretKey": secret, "s1": 12, "peers": [{"publicKey": peer_pub}], "obfs": {"type": "wgobfs", "key": "k"}})
+        )
+        .validate()
+        .is_err()
+    );
+    // Valid Phobos SOCKS5 inbound & outbound across all masking modes
+    for masking in ["none", "stun", "media", "tls"] {
+        outbound(
+            "phobos",
+            json!({"address": "127.0.0.1", "port": 1080, "key": "k", "masking": masking}),
+        )
+        .validate()
+        .unwrap();
+        inbound(
+            "phobos",
+            json!({"key": "k", "masking": masking, "username": "u", "password": "p"}),
+        )
+        .validate()
+        .unwrap();
+    }
+    assert!(
+        outbound("phobos", json!({"address": "127.0.0.1", "port": 1080, "key": ""}))
+            .validate()
+            .is_err()
+    );
+}
+
+#[test]
+fn fedarisha_s3_bypass_schema_validation() {
+    for proto in ["fedarisha", "s3bypass", "s3-bypass"] {
+        outbound(
+            proto,
+            json!({
+                "storage": {
+                    "type": "s3",
+                    "bucket": "my-bucket",
+                    "endpoint": "https://s3.example.com",
+                    "region": "us-east-1",
+                    "accessKey": "AKIA",
+                    "secretKey": "SECRET"
+                },
+                "tuning": {"pollIntervalMs": 50, "writeIntervalMs": 10}
+            }),
+        )
+        .validate()
+        .unwrap();
+        inbound(
+            proto,
+            json!({
+                "storage": {"type": "local", "localDir": "/tmp/fedarisha-test"}
+            }),
+        )
+        .validate()
+        .unwrap();
+    }
+    // Missing credentials or endpoint/region rejected
+    assert!(
+        outbound("s3bypass", json!({"storage": {"type": "s3", "bucket": "b"}}))
+            .validate()
+            .is_err()
+    );
+    assert!(
+        outbound("fedarisha", json!({"storage": {}}))
+            .validate()
+            .is_err()
+    );
+}

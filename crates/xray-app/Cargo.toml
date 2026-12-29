@@ -14,11 +14,23 @@ full = [
     "lua",
     "commander",
     "extra-apps",
+    "proto-wg-obfs",
+    "proto-s3-bypass",
+    "proto-tls-quic",
+    "proto-dns-tunnels",
+    "proto-rtc-tunnels",
+    "singbox",
     "xray-common/full",
     "xray-config/full",
     "xray-transport/full",
     "xray-proxy/full",
 ]
+proto-wg-obfs = ["xray-proxy/proto-wg-obfs"]
+proto-s3-bypass = ["xray-proxy/proto-s3-bypass"]
+proto-tls-quic = ["xray-proxy/proto-tls-quic"]
+proto-dns-tunnels = ["xray-proxy/proto-dns-tunnels"]
+proto-rtc-tunnels = ["xray-proxy/proto-rtc-tunnels"]
+singbox = ["xray-proxy/singbox"]
 lua = ["dep:mlua", "xray-common/lua", "xray-config/lua", "xray-transport/lua"]
 commander = ["dep:tonic", "dep:tower", "xray-config/extra-formats"]
 extra-apps = ["dep:croner"]

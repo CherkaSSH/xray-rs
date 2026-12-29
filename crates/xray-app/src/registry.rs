@@ -32,10 +32,17 @@ tokio::task_local! {
 pub(crate) fn canonical_protocol(name: &str) -> String {
     let name = name.trim().to_ascii_lowercase();
     match name.as_str() {
-        "tunnel" => "dokodemo-door".into(),
+        "tunnel" | "redirect" | "tproxy" => "dokodemo-door".into(),
+        "auto-selector" | "autoselector" => "urltest".into(),
         "mixed" => "socks".into(),
         "direct" => "freedom".into(),
         "block" => "blackhole".into(),
+        "amneziawg" | "awg" => "wireguard".into(),
+        "s3bypass" | "s3-bypass" => "fedarisha".into(),
+        "hysteria2" => "hysteria".into(),
+        "ssr" => "shadowsocksr".into(),
+        "stormdns" | "masterdnsvpn" => "masterdns".into(),
+        "wdttplus" => "wdtt-plus".into(),
         _ => name,
     }
 }
@@ -555,6 +562,41 @@ impl Registry {
                             | "mixed"
                             | "http"
                             | "wireguard"
+                            | "amneziawg"
+                            | "awg"
+                            | "phobos"
+                            | "fedarisha"
+                            | "s3bypass"
+                            | "s3-bypass"
+                            | "tuic"
+                            | "anytls"
+                            | "shadowtls"
+                            | "hysteria"
+                            | "hysteria1"
+                            | "hysteria2"
+                            | "naive"
+                            | "trusttunnel"
+                            | "juicity"
+                            | "snell"
+                            | "shadowsocksr"
+                            | "ssr"
+                            | "ssh"
+                            | "mieru"
+                            | "dnstt"
+                            | "vaydns"
+                            | "slipstream"
+                            | "masterdns"
+                            | "stormdns"
+                            | "cottendns"
+                            | "soar"
+                            | "mrtt"
+                            | "qwdtt"
+                            | "wdtt-plus"
+                            | "wdttplus"
+                            | "csqtt"
+                            | "freeturn"
+                            | "olcrtc"
+                            | "openflux"
                     )
             })
             .map(|entry| InboundSummary {
@@ -580,7 +622,61 @@ pub(crate) fn build_inbound_handler(
         "vmess" => xray_proxy::vmess::inbound::New(cfg, ctx),
         "trojan" => xray_proxy::trojan::NewServer(cfg, ctx),
         "wireguard" => xray_proxy::wireguard::NewServer(cfg, ctx),
-        "hysteria" => xray_proxy::hysteria::NewServer(cfg, ctx),
+        #[cfg(feature = "proto-wg-obfs")]
+        "phobos" => xray_proxy::phobos::NewServer(cfg, ctx),
+        #[cfg(feature = "proto-s3-bypass")]
+        "fedarisha" => xray_proxy::fedarisha::NewServer(cfg, ctx),
+        "hysteria" => {
+            let v = cfg
+                .Settings
+                .get("version")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(2);
+            if v == 1 {
+                #[cfg(feature = "proto-tls-quic")]
+                {
+                    xray_proxy::hysteria1::NewServer(cfg, ctx)
+                }
+                #[cfg(not(feature = "proto-tls-quic"))]
+                {
+                    Err(XrayError::Unsupported(
+                        "hysteria1 disabled in this build (enable feature `proto-tls-quic`)".into(),
+                    ))
+                }
+            } else {
+                xray_proxy::hysteria::NewServer(cfg, ctx)
+            }
+        }
+        #[cfg(feature = "proto-tls-quic")]
+        "hysteria1" => xray_proxy::hysteria1::NewServer(cfg, ctx),
+        #[cfg(feature = "proto-tls-quic")]
+        "tuic" => xray_proxy::tuic::NewServer(cfg, ctx),
+        #[cfg(feature = "proto-tls-quic")]
+        "anytls" => xray_proxy::anytls::NewServer(cfg, ctx),
+        #[cfg(feature = "proto-tls-quic")]
+        "shadowtls" => xray_proxy::shadowtls::NewServer(cfg, ctx),
+        #[cfg(feature = "proto-tls-quic")]
+        "naive" => xray_proxy::naive::NewServer(cfg, ctx),
+        #[cfg(feature = "proto-tls-quic")]
+        "trusttunnel" => xray_proxy::trusttunnel::NewServer(cfg, ctx),
+        #[cfg(feature = "proto-tls-quic")]
+        "juicity" => xray_proxy::juicity::NewServer(cfg, ctx),
+        #[cfg(feature = "proto-tls-quic")]
+        "snell" => xray_proxy::snell::NewServer(cfg, ctx),
+        #[cfg(feature = "proto-tls-quic")]
+        "shadowsocksr" => xray_proxy::ssr::NewServer(cfg, ctx),
+        #[cfg(feature = "proto-tls-quic")]
+        "ssh" => xray_proxy::ssh::NewServer(cfg, ctx),
+        #[cfg(feature = "proto-tls-quic")]
+        "mieru" => xray_proxy::mieru::NewServer(cfg, ctx),
+        #[cfg(feature = "proto-dns-tunnels")]
+        "dnstt" | "vaydns" | "slipstream" | "masterdns" | "cottendns" | "soar" => {
+            xray_proxy::dns_tunnel::NewServer(cfg, ctx)
+        }
+        #[cfg(feature = "proto-rtc-tunnels")]
+        "mrtt" | "qwdtt" | "wdtt-plus" | "csqtt" | "freeturn" | "olcrtc" | "openflux" => {
+            xray_proxy::rtc_tunnel::NewServer(cfg, ctx)
+        }
         "masque" => xray_proxy::masque::NewServer(cfg, ctx),
         "tun" => xray_proxy::tun::New(cfg, ctx),
         "shadowsocks-2022" | "shadowsocks_2022" => {
@@ -618,8 +714,66 @@ pub(crate) fn build_outbound_handler(
         "socks" => xray_proxy::socks::NewClient(cfg, ctx),
         "http" => xray_proxy::http::NewClient(cfg, ctx),
         "wireguard" => xray_proxy::wireguard::NewClient(cfg, ctx),
-        "hysteria" => xray_proxy::hysteria::NewClient(cfg, ctx),
+        #[cfg(feature = "proto-wg-obfs")]
+        "phobos" => xray_proxy::phobos::NewClient(cfg, ctx),
+        #[cfg(feature = "proto-s3-bypass")]
+        "fedarisha" => xray_proxy::fedarisha::NewClient(cfg, ctx),
+        "hysteria" => {
+            let v = cfg
+                .Settings
+                .get("version")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(2);
+            if v == 1 {
+                #[cfg(feature = "proto-tls-quic")]
+                {
+                    xray_proxy::hysteria1::NewClient(cfg, ctx)
+                }
+                #[cfg(not(feature = "proto-tls-quic"))]
+                {
+                    Err(XrayError::Unsupported(
+                        "hysteria1 disabled in this build (enable feature `proto-tls-quic`)".into(),
+                    ))
+                }
+            } else {
+                xray_proxy::hysteria::NewClient(cfg, ctx)
+            }
+        }
+        #[cfg(feature = "proto-tls-quic")]
+        "hysteria1" => xray_proxy::hysteria1::NewClient(cfg, ctx),
+        #[cfg(feature = "proto-tls-quic")]
+        "tuic" => xray_proxy::tuic::NewClient(cfg, ctx),
+        #[cfg(feature = "proto-tls-quic")]
+        "anytls" => xray_proxy::anytls::NewClient(cfg, ctx),
+        #[cfg(feature = "proto-tls-quic")]
+        "shadowtls" => xray_proxy::shadowtls::NewClient(cfg, ctx),
+        #[cfg(feature = "proto-tls-quic")]
+        "naive" => xray_proxy::naive::NewClient(cfg, ctx),
+        #[cfg(feature = "proto-tls-quic")]
+        "trusttunnel" => xray_proxy::trusttunnel::NewClient(cfg, ctx),
+        #[cfg(feature = "proto-tls-quic")]
+        "juicity" => xray_proxy::juicity::NewClient(cfg, ctx),
+        #[cfg(feature = "proto-tls-quic")]
+        "snell" => xray_proxy::snell::NewClient(cfg, ctx),
+        #[cfg(feature = "proto-tls-quic")]
+        "shadowsocksr" => xray_proxy::ssr::NewClient(cfg, ctx),
+        #[cfg(feature = "proto-tls-quic")]
+        "ssh" => xray_proxy::ssh::NewClient(cfg, ctx),
+        #[cfg(feature = "proto-tls-quic")]
+        "mieru" => xray_proxy::mieru::NewClient(cfg, ctx),
+        #[cfg(feature = "proto-dns-tunnels")]
+        "dnstt" | "vaydns" | "slipstream" | "masterdns" | "cottendns" | "soar" => {
+            xray_proxy::dns_tunnel::NewClient(cfg, ctx)
+        }
+        #[cfg(feature = "proto-rtc-tunnels")]
+        "mrtt" | "qwdtt" | "wdtt-plus" | "csqtt" | "freeturn" | "olcrtc" | "openflux" => {
+            xray_proxy::rtc_tunnel::NewClient(cfg, ctx)
+        }
         "masque" => xray_proxy::masque::NewClient(cfg, ctx),
+        #[cfg(feature = "singbox")]
+        "selector" => xray_proxy::group::NewSelector(cfg, ctx),
+        #[cfg(feature = "singbox")]
+        "urltest" => xray_proxy::group::NewUrlTest(cfg, ctx),
         "loopback" => xray_proxy::loopback::New(cfg, ctx),
         "dns" => xray_proxy::dns::New(cfg, ctx),
         "shadowsocks-2022" | "shadowsocks_2022" => {

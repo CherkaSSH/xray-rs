@@ -1,31 +1,38 @@
-//! Userspace WireGuard. The tunnel handles outer UDP only. Applications see the
-//! inner TCP streams and UDP datagrams, including their original destinations.
+//! Userspace WireGuard and AmneziaWG 3.1. The tunnel handles outer UDP only.
+//! Applications see the inner TCP streams and UDP datagrams, including their
+//! original destinations.
+mod awg;
 mod device;
 mod inbound;
 mod netstack;
+mod noise;
+pub(crate) mod obfs;
 mod outbound;
 
+use self::awg::{AwgConfig, PeerRelay};
+use self::obfs::WireGuardObfs;
 use crate::{InboundHandler, OutboundHandler, ProxyBuildContext};
 use base64::{
     Engine,
     engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD},
 };
-use boringtun::x25519::{PublicKey, StaticSecret};
 use ipnet::IpNet;
 use serde_json::Value;
 use std::{collections::HashSet, net::IpAddr, sync::Arc};
+use x25519_dalek::{PublicKey, StaticSecret};
 use xray_common::{
     Destination, Network, Result, XrayError,
     log::{RecordGeneral, Severity},
 };
-use xray_config::{InboundDetourConfig, OutboundDetourConfig, WireGuardConfig};
+use xray_config::{AwgUintRange, InboundDetourConfig, OutboundDetourConfig, WireGuardConfig};
 use zeroize::Zeroizing;
 
 struct Peer {
     public: PublicKey,
     psk: Option<Zeroizing<[u8; 32]>>,
     endpoint: Option<Destination>,
-    keepalive: Option<u16>,
+    keepalive: Option<AwgUintRange>,
+    relay: Option<PeerRelay>,
     email: String,
     level: u32,
 }
@@ -39,6 +46,8 @@ struct Config {
     reserved: [u8; 3],
     mtu: usize,
     no_kernel_tun: bool,
+    awg: AwgConfig,
+    obfs: Option<WireGuardObfs>,
 }
 
 pub(super) fn log_general(severity: Severity, content: &str) {
@@ -90,6 +99,21 @@ impl Config {
     fn parse(settings: &Value, client: bool) -> Result<Arc<Self>> {
         let mut cfg = WireGuardConfig::deserialize(settings)
             .map_err(|e| XrayError::Config(format!("invalid WireGuard settings: {e}")))?;
+        let awg = AwgConfig::from_wireguard_config(&cfg, key)?;
+        let obfs = cfg
+            .Obfs
+            .as_ref()
+            .map(WireGuardObfs::from_config)
+            .transpose()?;
+        if obfs.is_some()
+            && (!awg.uses_standard_headers()
+                || awg.jc != 0
+                || awg.random_trailers)
+        {
+            return Err(XrayError::Config(
+                "WireGuard obfuscation cannot be combined with AmneziaWG".into(),
+            ));
+        }
         let private = StaticSecret::from(key(&cfg.SecretKey)?);
         let public = PublicKey::from(&private);
         if client && cfg.Peers.is_empty() || cfg.Peers.len() > 0xffffff {
@@ -129,8 +153,8 @@ impl Config {
             } else {
                 Some(Zeroizing::new(key(&peer.PreSharedKey)?))
             };
-            let keepalive = u16::try_from(peer.KeepAlive)
-                .map_err(|_| XrayError::Config("invalid WireGuard keepAlive".into()))?;
+            let keepalive = peer.KeepAlive.filter(|r| !r.is_zero());
+            let relay = PeerRelay::parse(&peer.RelayKey, &peer.RelayPath, key)?;
             let endpoint = if client {
                 let mut dest: Destination = peer.Endpoint.parse()?;
                 if dest.Port == 0 {
@@ -158,7 +182,8 @@ impl Config {
                 public: pk,
                 psk,
                 endpoint,
-                keepalive: (keepalive != 0).then_some(keepalive),
+                keepalive,
+                relay,
                 email: peer.Email,
                 level: peer.Level,
             });
@@ -196,6 +221,8 @@ impl Config {
             reserved,
             mtu,
             no_kernel_tun: cfg.NoKernelTun,
+            awg,
+            obfs,
         }))
     }
 

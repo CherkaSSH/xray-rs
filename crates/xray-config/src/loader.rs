@@ -178,6 +178,13 @@ fn read_config(path: &Path, strict: bool, requested: RequestedFormat) -> XResult
             if !strict {
                 clean_jsonc(&mut data);
             }
+            if let Ok(val) = serde_json::from_slice::<Value>(&data)
+                && crate::singbox::is_singbox_json(&val)
+            {
+                let translated = crate::singbox::translate_if_singbox(val);
+                return serde_json::from_value::<Config>(translated)
+                    .map_err(|e| file_error(path, e));
+            }
             serde_json::from_slice::<Config>(&data).map_err(|e| file_error(path, e))
         }
         #[cfg(feature = "extra-formats")]
@@ -792,6 +799,53 @@ const SCHEMA_KEYS: &[&str] = &[
     "endpoint",
     "keepAlive",
     "allowedIPs",
+    "jc",
+    "jmin",
+    "jmax",
+    "s1",
+    "s2",
+    "s3",
+    "s4",
+    "h1",
+    "h2",
+    "h3",
+    "h4",
+    "i1",
+    "i2",
+    "i3",
+    "i4",
+    "i5",
+    "header_protection_key",
+    "content_padding_addition",
+    "rekey_after_time",
+    "rekey_timeout",
+    "reject_after_time",
+    "keepalive_timeout",
+    "max_handshake_attempts",
+    "random_trailers",
+    "disable_cookies",
+    "relay_key",
+    "relay_path",
+    "obfs",
+    "masking",
+    "max_dummy",
+    "obfuscate_bytes",
+    "media_pt",
+    "media_ssrc",
+    "media_clock",
+    "server_port",
+    "storage",
+    "tuning",
+    "bucket",
+    "region",
+    "prefix",
+    "accessKey",
+    "localDir",
+    "sessionsDir",
+    "pollIntervalMs",
+    "writeIntervalMs",
+    "idleTimeoutSec",
+    "maxFileSizeBytes",
     "desc",
     "guid",
     "gateway",
@@ -997,6 +1051,24 @@ const KEY_ALIASES: &[(&str, &str)] = &[
     ("permitwithoutstream", "permit_without_stream"),
     ("initialwindowsize", "initial_windows_size"),
     ("useragent", "user_agent"),
+    ("headerprotectionkey", "header_protection_key"),
+    ("contentpaddingaddition", "content_padding_addition"),
+    ("rekeyaftertime", "rekey_after_time"),
+    ("rekeytimeout", "rekey_timeout"),
+    ("rejectaftertime", "reject_after_time"),
+    ("keepalivetimeout", "keepalive_timeout"),
+    ("maxhandshakeattempts", "max_handshake_attempts"),
+    ("randomtrailers", "random_trailers"),
+    ("disablecookies", "disable_cookies"),
+    ("relaykey", "relay_key"),
+    ("relaypath", "relay_path"),
+    ("persistentkeepalive", "keepAlive"),
+    ("persistent_keepalive_interval", "keepAlive"),
+    ("maxdummy", "max_dummy"),
+    ("obfuscatebytes", "obfuscate_bytes"),
+    ("mediapt", "media_pt"),
+    ("mediassrc", "media_ssrc"),
+    ("mediaclock", "media_clock"),
 ];
 
 static CANONICAL_KEYS: LazyLock<HashMap<String, &'static str>> = LazyLock::new(|| {
@@ -1451,7 +1523,7 @@ mod pb {
     use crate::schema as cfg;
     use base64::{
         Engine as _,
-        engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
+        engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE_NO_PAD},
     };
     use prost::Message;
     use serde::de::DeserializeOwned;
@@ -2386,6 +2458,8 @@ mod pb {
             endpoint: String => (string, tag="3"),
             keep_alive: String => (string, tag="4"),
             allowed_ips: Vec<String> => (string, repeated, tag="5"),
+            relay_key: String => (string, tag="6"),
+            relay_path: String => (string, tag="7"),
         }
         WireguardDeviceConfigProto {
             secret_key: String => (string, tag="1"),
@@ -2397,6 +2471,7 @@ mod pb {
             is_client: bool => (bool, tag="8"),
             no_kernel_tun: bool => (bool, tag="9"),
             dns: Vec<String> => (string, repeated, tag="10"),
+            amnezia_options: BTreeMap<String, String> => (btree_map="string, string", tag="11"),
         }
         DnsRuleConfigProto {
             action: i32 => (int32, tag="1"),
@@ -6255,13 +6330,16 @@ mod pb {
         }
         let trimmed = value.trim_end_matches('=');
         let decoded = if trimmed.contains('+') || trimmed.contains('/') {
-            STANDARD.decode(trimmed)
+            STANDARD_NO_PAD.decode(trimmed)
         } else {
             URL_SAFE_NO_PAD
                 .decode(trimmed)
-                .or_else(|_| STANDARD.decode(trimmed))
+                .or_else(|_| STANDARD_NO_PAD.decode(trimmed))
         }
         .map_err(|e| err(format!("failed to deserialize wireguard key: {e}")))?;
+        if decoded.len() != 32 {
+            return Err(err("wireguard key must contain exactly 32 bytes"));
+        }
         Ok(hex::encode(decoded))
     }
 
@@ -7839,21 +7917,94 @@ mod pb {
                 parse_wireguard_key(&peer.PreSharedKey)?
             },
             endpoint: peer.Endpoint.clone(),
-            keep_alive: if peer.KeepAlive == 0 {
-                String::new()
-            } else {
-                peer.KeepAlive.to_string()
+            keep_alive: match peer.KeepAlive {
+                Some(r) if !r.is_zero() => r.to_string(),
+                _ => String::new(),
             },
             allowed_ips: if peer.AllowedIPs.is_empty() {
                 vec!["0.0.0.0/0".into(), "::0/0".into()]
             } else {
                 peer.AllowedIPs.clone()
             },
+            relay_key: if peer.RelayKey.is_empty() {
+                String::new()
+            } else {
+                parse_wireguard_key(&peer.RelayKey)?
+            },
+            relay_path: peer.RelayPath.clone(),
         })
+    }
+
+    fn encode_amnezia_options(config: &cfg::WireGuardConfig) -> XResult<BTreeMap<String, String>> {
+        let mut opts = BTreeMap::new();
+        for (name, val) in [("jc", config.Jc), ("jmin", config.Jmin), ("jmax", config.Jmax)] {
+            if let Some(v) = val {
+                opts.insert(name.into(), v.to_string());
+            }
+        }
+        for (name, val) in [
+            ("s1", config.S1),
+            ("s2", config.S2),
+            ("s3", config.S3),
+            ("s4", config.S4),
+        ] {
+            if let Some(v) = val {
+                opts.insert(name.into(), v.to_string());
+            }
+        }
+        for (name, val) in [
+            ("h1", config.H1),
+            ("h2", config.H2),
+            ("h3", config.H3),
+            ("h4", config.H4),
+            ("content_padding_addition", config.ContentPaddingAddition),
+            ("rekey_after_time", config.RekeyAfterTime),
+            ("rekey_timeout", config.RekeyTimeout),
+            ("reject_after_time", config.RejectAfterTime),
+            ("keepalive_timeout", config.KeepaliveTimeout),
+            ("max_handshake_attempts", config.MaxHandshakeAttempts),
+        ] {
+            if let Some(v) = val {
+                opts.insert(name.into(), v.to_string());
+            }
+        }
+        for (name, val) in [
+            ("random_trailers", config.RandomTrailers),
+            ("disable_cookies", config.DisableCookies),
+        ] {
+            if let Some(v) = val {
+                opts.insert(name.into(), v.to_string());
+            }
+        }
+        if !config.HeaderProtectionKey.is_empty() {
+            opts.insert(
+                "header_protection_key".into(),
+                parse_wireguard_key(&config.HeaderProtectionKey)?,
+            );
+        }
+        for (name, val) in [
+            ("i1", &config.I1),
+            ("i2", &config.I2),
+            ("i3", &config.I3),
+            ("i4", &config.I4),
+            ("i5", &config.I5),
+        ] {
+            if !val.is_empty() {
+                opts.insert(name.into(), val.clone());
+            }
+        }
+        if let Some(obfs) = &config.Obfs {
+            opts.insert(
+                "obfs".into(),
+                serde_json::to_string(obfs).map_err(err)?,
+            );
+        }
+        Ok(opts)
     }
 
     fn encode_wireguard(settings: &Value, is_client: bool) -> XResult<TypedMessage> {
         let config: cfg::WireGuardConfig = decode_settings(settings)?;
+        let amnezia_options = encode_amnezia_options(&config)?;
         let mut peers = Vec::new();
         let proto = WireguardDeviceConfigProto {
             secret_key: parse_wireguard_key(&config.SecretKey)?,
@@ -7876,6 +8027,7 @@ mod pb {
             is_client,
             no_kernel_tun: config.NoKernelTun,
             dns: config.DNS.iter().map(ToString::to_string).collect(),
+            amnezia_options,
         };
         let mut proto = proto;
         for peer in &config.Peers {
@@ -7916,6 +8068,15 @@ mod pb {
             .iter()
             .map(|value| value.parse::<IpAddr>().map_err(err))
             .collect::<XResult<Vec<_>>>()?;
+        let opts = &proto.amnezia_options;
+        let opt_u32 = |k: &str| opts.get(k).map(|v| v.parse::<u32>().map_err(err)).transpose();
+        let opt_u16 = |k: &str| opts.get(k).map(|v| v.parse::<u16>().map_err(err)).transpose();
+        let opt_range = |k: &str| {
+            opts.get(k)
+                .map(|v| v.parse::<cfg::AwgUintRange>())
+                .transpose()
+        };
+        let opt_bool = |k: &str| opts.get(k).map(|v| v.parse::<bool>().map_err(err)).transpose();
         let config = cfg::WireGuardConfig {
             NoKernelTun: proto.no_kernel_tun,
             SecretKey: proto.secret_key,
@@ -7926,6 +8087,38 @@ mod pb {
             DNS: dns,
             domain_strategy: String::new(),
             workers: 0,
+            Jc: opt_u32("jc")?,
+            Jmin: opt_u32("jmin")?,
+            Jmax: opt_u32("jmax")?,
+            S1: opt_u16("s1")?,
+            S2: opt_u16("s2")?,
+            S3: opt_u16("s3")?,
+            S4: opt_u16("s4")?,
+            H1: opt_range("h1")?,
+            H2: opt_range("h2")?,
+            H3: opt_range("h3")?,
+            H4: opt_range("h4")?,
+            I1: opts.get("i1").cloned().unwrap_or_default(),
+            I2: opts.get("i2").cloned().unwrap_or_default(),
+            I3: opts.get("i3").cloned().unwrap_or_default(),
+            I4: opts.get("i4").cloned().unwrap_or_default(),
+            I5: opts.get("i5").cloned().unwrap_or_default(),
+            HeaderProtectionKey: opts
+                .get("header_protection_key")
+                .cloned()
+                .unwrap_or_default(),
+            ContentPaddingAddition: opt_range("content_padding_addition")?,
+            RekeyAfterTime: opt_range("rekey_after_time")?,
+            RekeyTimeout: opt_range("rekey_timeout")?,
+            RejectAfterTime: opt_range("reject_after_time")?,
+            KeepaliveTimeout: opt_range("keepalive_timeout")?,
+            MaxHandshakeAttempts: opt_range("max_handshake_attempts")?,
+            RandomTrailers: opt_bool("random_trailers")?,
+            DisableCookies: opt_bool("disable_cookies")?,
+            Obfs: opts
+                .get("obfs")
+                .map(|raw| serde_json::from_str(raw).map_err(err))
+                .transpose()?,
         };
         Ok(("wireguard".into(), prune_json(to_value(config)?)))
     }
@@ -7935,14 +8128,21 @@ mod pb {
         level: u32,
         email: String,
     ) -> XResult<cfg::WireGuardPeerConfig> {
+        let keep_alive = if proto.keep_alive.is_empty() {
+            None
+        } else {
+            Some(proto.keep_alive.parse::<cfg::AwgUintRange>()?)
+        };
         Ok(cfg::WireGuardPeerConfig {
             PublicKey: proto.public_key,
             PreSharedKey: proto.pre_shared_key,
             Endpoint: proto.endpoint,
-            KeepAlive: proto.keep_alive.parse().unwrap_or_default(),
+            KeepAlive: keep_alive,
             AllowedIPs: proto.allowed_ips,
             Level: level,
             Email: email,
+            RelayKey: proto.relay_key,
+            RelayPath: proto.relay_path,
         })
     }
 
@@ -8344,7 +8544,7 @@ mod pb {
             "http" => encode_http_inbound(settings),
             "dokodemo-door" | "tunnel" => encode_dokodemo(settings),
             "loopback" => encode_loopback(settings),
-            "wireguard" => encode_wireguard(settings, false),
+            "wireguard" | "amneziawg" | "awg" => encode_wireguard(settings, false),
             "hysteria" => encode_hysteria_inbound(settings),
             "masque" => encode_masque_inbound(settings),
             "tun" => encode_tun(settings),
@@ -8401,7 +8601,7 @@ mod pb {
                 ))
             }
             "loopback" => encode_loopback(settings),
-            "wireguard" => encode_wireguard(settings, true),
+            "wireguard" | "amneziawg" | "awg" => encode_wireguard(settings, true),
             "dns" => encode_dns_outbound(settings),
             "hysteria" => encode_hysteria_outbound(settings),
             "masque" => encode_masque_outbound(settings),

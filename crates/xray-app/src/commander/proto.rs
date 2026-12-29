@@ -615,6 +615,8 @@ messages! {
         endpoint: String => (string, tag="3"),
         keep_alive: String => (string, tag="4"),
         allowed_ips: Vec<String> => (string, repeated, tag="5"),
+        relay_key: String => (string, tag="6"),
+        relay_path: String => (string, tag="7"),
     }
     WireguardDeviceConfigProto {
         secret_key: String => (string, tag="1"),
@@ -626,6 +628,7 @@ messages! {
         is_client: bool => (bool, tag="8"),
         no_kernel_tun: bool => (bool, tag="9"),
         dns: Vec<String> => (string, repeated, tag="10"),
+        amnezia_options: BTreeMap<String, String> => (btree_map="string, string", tag="11"),
     }
 
     Endpoint {

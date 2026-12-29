@@ -27,6 +27,12 @@ full = [
 # Minimal OpenWrt/router feature set (all proxy protocols & transports, no Lua/commander/pb/yaml/toml/xdrive/kcp/extra-cli).
 # Combine with `low-mem` for single-thread + 16 KiB buffers (--features router,low-mem).
 router = []
+proto-wg-obfs = ["xray-proxy/proto-wg-obfs", "xray-app/proto-wg-obfs"]
+proto-s3-bypass = ["xray-proxy/proto-s3-bypass", "xray-app/proto-s3-bypass"]
+proto-tls-quic = ["xray-proxy/proto-tls-quic", "xray-app/proto-tls-quic"]
+proto-dns-tunnels = ["xray-proxy/proto-dns-tunnels", "xray-app/proto-dns-tunnels"]
+proto-rtc-tunnels = ["xray-proxy/proto-rtc-tunnels", "xray-app/proto-rtc-tunnels"]
+singbox = ["xray-proxy/singbox", "xray-app/singbox"]
 low-mem = ["xray-common/low-mem", "xray-proxy/low-mem", "xray-app/low-mem"]
 commander = ["dep:tonic", "dep:reqwest", "dep:prost", "xray-app/commander"]
 extra-formats = ["xray-config/extra-formats"]

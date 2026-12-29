@@ -719,3 +719,24 @@ fn parse_duration(input: &str) -> Option<i64> {
     }
     total.try_into().ok()
 }
+
+/// Sing-box / Clash REST API settings (`experimental.clash_api`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClashApiConfig {
+    #[serde(rename = "externalController", alias = "external_controller", skip_serializing_if = "String::is_empty")]
+    pub ExternalController: String,
+    #[serde(rename = "secret", skip_serializing_if = "String::is_empty")]
+    pub Secret: String,
+    #[serde(rename = "defaultMode", alias = "default_mode", skip_serializing_if = "String::is_empty")]
+    pub DefaultMode: String,
+    #[serde(rename = "externalUi", alias = "external_ui", skip_serializing_if = "String::is_empty")]
+    pub ExternalUi: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ExperimentalConfig {
+    #[serde(rename = "clashApi", alias = "clash_api", skip_serializing_if = "Option::is_none")]
+    pub ClashApi: Option<ClashApiConfig>,
+}

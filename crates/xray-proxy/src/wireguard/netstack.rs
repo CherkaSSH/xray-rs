@@ -3,8 +3,8 @@ use super::{
     device::{Device as Tunnel, Frame},
     log_general, unicast,
 };
+use super::noise::dst_address;
 use crate::SessionContext;
-use boringtun::noise::Tunn;
 use bytes::Bytes;
 use smoltcp::{
     iface::{Config as InterfaceConfig, Interface, SocketHandle, SocketSet},
@@ -153,7 +153,7 @@ pub(super) async fn serve(config: Arc<Config>, devices: Vec<Tunnel>, mut role: R
     loop {
         let delay = stack.poll(&role);
         while let Some(ip) = stack.link.output.pop_front() {
-            let Some(index) = Tunn::dst_address(&ip).and_then(|dst| stack.config.route(dst)) else {
+            let Some(index) = dst_address(&ip).and_then(|dst| stack.config.route(dst)) else {
                 continue;
             };
             let queue = if role.server() { 0 } else { index };
@@ -1087,7 +1087,7 @@ impl Link {
 mod tests {
     use super::*;
     use crate::wireguard::device::Device;
-    use boringtun::x25519::{PublicKey, StaticSecret};
+    use x25519_dalek::{PublicKey, StaticSecret};
     use bytes::Bytes;
     use serde_json::json;
     use std::{

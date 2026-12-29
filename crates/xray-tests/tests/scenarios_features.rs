@@ -1046,6 +1046,621 @@ async fn test_wireguard_udp() -> Result<()> {
     finish(result, vec![server, client]).await
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_amneziawg_3_1_tcp_and_udp() -> Result<()> {
+    let tcp_origin = MockTcpServer::xor().await?;
+    let udp_origin = MockUdpServer::xor().await?;
+    let [server_port, tcp_port, tcp6_port, udp_port] = pick_ports::<4>()?;
+    let client_public = wg_public_key(WG_CLIENT_PRIVATE)?;
+    let server_public = wg_public_key(WG_SERVER_PRIVATE)?;
+    let psk = "aa".repeat(32);
+    let hp_key = "55".repeat(32);
+    let relay_key = "66".repeat(32);
+
+    let awg_shared = || {
+        let mut settings = json!({
+            "mtu": 1280,
+            "s1": 16,
+            "s2": 20,
+            "s3": 24,
+            "s4": 28,
+            "h1": "100000-100999",
+            "h2": "200000-200999",
+            "h3": "300000-300999",
+            "h4": "400000-400999",
+            "header_protection_key": hp_key,
+            "content_padding_addition": "8-32",
+            "random_trailers": true,
+            "disable_cookies": true,
+        });
+        let obj = settings.as_object_mut().unwrap();
+        obj.insert("rekey_after_time".into(), json!("100-120"));
+        obj.insert("rekey_timeout".into(), json!("3-5"));
+        obj.insert("reject_after_time".into(), json!("170-180"));
+        obj.insert("keepalive_timeout".into(), json!("8-12"));
+        obj.insert("max_handshake_attempts".into(), json!("15-20"));
+        settings
+    };
+
+    let mut server_settings = awg_shared();
+    {
+        let obj = server_settings.as_object_mut().unwrap();
+        obj.insert("secretKey".into(), json!(WG_SERVER_PRIVATE));
+        obj.insert("address".into(), json!(["10.0.0.1", "fd00::1"]));
+        obj.insert(
+            "peers".into(),
+            json!([{
+                "email": "awg@xray.com",
+                "publicKey": client_public,
+                "preSharedKey": psk,
+                "allowedIPs": ["10.0.0.2/32", "fd00::2/128"],
+            }]),
+        );
+    }
+
+    let server_config = with_log(json!({
+        "inbounds": [{
+            "tag": "awg-in",
+            "listen": LOOPBACK,
+            "port": server_port,
+            "protocol": "amneziawg",
+            "settings": server_settings,
+        }],
+        "outbounds": [
+            {
+                "tag": "tcp",
+                "protocol": "freedom",
+                "settings": {
+                    "redirect": tcp_origin.addr().to_string(),
+                    "firewall": [{"action": "allow"}],
+                },
+            },
+            {
+                "tag": "udp",
+                "protocol": "freedom",
+                "settings": {
+                    "redirect": udp_origin.addr().to_string(),
+                    "firewall": [{"action": "allow"}],
+                },
+            },
+        ],
+        "routing": {
+            "rules": [
+                {"type": "field", "network": "tcp", "outboundTag": "tcp"},
+                {"type": "field", "network": "udp", "outboundTag": "udp"},
+            ]
+        },
+    }));
+
+    let mut client_settings = awg_shared();
+    {
+        let obj = client_settings.as_object_mut().unwrap();
+        obj.insert("noKernelTun".into(), json!(true));
+        obj.insert("secretKey".into(), json!(WG_CLIENT_PRIVATE));
+        obj.insert("address".into(), json!(["10.0.0.2", "fd00::2"]));
+        obj.insert("jc".into(), json!(4));
+        obj.insert("jmin".into(), json!(40));
+        obj.insert("jmax".into(), json!(80));
+        obj.insert(
+            "i1".into(),
+            json!("<b 0xdeadbeef><t><c><r 12><rc 6><rd 6>"),
+        );
+        obj.insert("i2".into(), json!("<b 0x01020304><r 16>"));
+        obj.insert(
+            "peers".into(),
+            json!([{
+                "endpoint": format!("{LOOPBACK}:{server_port}"),
+                "publicKey": server_public,
+                "preSharedKey": psk,
+                "keepAlive": "20-30",
+                "relay_key": relay_key,
+                "relay_path": "0102030405060708",
+                "allowedIPs": ["0.0.0.0/0", "::/0"],
+            }]),
+        );
+    }
+
+    let client_config = with_log(json!({
+        "inbounds": [
+            named_dokodemo("tcp4", tcp_port, "192.0.2.1:7".parse()?, "tcp"),
+            named_dokodemo("tcp6", tcp6_port, "[2001:db8::1]:7".parse()?, "tcp"),
+            named_dokodemo("udp", udp_port, "192.0.2.1:7".parse()?, "udp"),
+        ],
+        "outbounds": [{
+            "tag": "awg-out",
+            "protocol": "amneziawg",
+            "settings": client_settings,
+        }],
+    }));
+
+    let server = start(&server_config).await?;
+    let client = start(&client_config).await?;
+    let result = bounded("AmneziaWG 3.1 TCP+UDP", async {
+        let data4 = payload(32 * 1024, 71);
+        let data6 = payload(16 * 1024, 72);
+        let udp_data = payload(1024, 73);
+        let t4 = assert_tcp_xor_roundtrip(loopback(tcp_port), &data4);
+        let t6 = assert_tcp_xor_roundtrip(loopback(tcp6_port), &data6);
+        let u4 = assert_udp_xor_roundtrip(loopback(udp_port), &udp_data);
+        tokio::try_join!(t4, t6, u4).map(|_| ())
+    })
+    .await;
+    finish(result, vec![server, client]).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_wg_obfs_and_phobos_end_to_end() -> Result<()> {
+    let tcp_origin = MockTcpServer::xor().await?;
+    let udp_origin = MockUdpServer::xor().await?;
+    let client_public = wg_public_key(WG_CLIENT_PRIVATE)?;
+    let server_public = wg_public_key(WG_SERVER_PRIVATE)?;
+
+    // 1. WireGuard over wg-obfuscator (STUN), Phobos (MEDIA), and wgobfs (ChaCha6)
+    for (label, obfs) in [
+        (
+            "wg-obfuscator-stun",
+            json!({"type": "wg-obfuscator", "key": "stun-key", "masking": "stun", "max_dummy": 16}),
+        ),
+        (
+            "phobos-media",
+            json!({"type": "phobos", "key": "media-key", "masking": "media", "media_pt": 98, "media_ssrc": 12345}),
+        ),
+        (
+            "wgobfs",
+            json!({"type": "wgobfs", "key": "chacha6-key"}),
+        ),
+    ] {
+        let [server_port, tcp_port, udp_port] = pick_ports::<3>()?;
+        let server_cfg = with_log(json!({
+            "inbounds": [{
+                "tag": "wg-in",
+                "listen": LOOPBACK,
+                "port": server_port,
+                "protocol": "wireguard",
+                "settings": {
+                    "secretKey": WG_SERVER_PRIVATE,
+                    "address": ["10.0.0.1"],
+                    "obfs": obfs,
+                    "peers": [{"publicKey": client_public, "allowedIPs": ["10.0.0.2/32"]}],
+                },
+            }],
+            "outbounds": [
+                {"tag": "tcp", "protocol": "freedom", "settings": {"redirect": tcp_origin.addr().to_string(), "firewall": [{"action": "allow"}]}},
+                {"tag": "udp", "protocol": "freedom", "settings": {"redirect": udp_origin.addr().to_string(), "firewall": [{"action": "allow"}]}},
+            ],
+            "routing": {"rules": [
+                {"type": "field", "network": "tcp", "outboundTag": "tcp"},
+                {"type": "field", "network": "udp", "outboundTag": "udp"},
+            ]},
+        }));
+        let client_cfg = with_log(json!({
+            "inbounds": [
+                named_dokodemo("tcp4", tcp_port, "192.0.2.1:7".parse()?, "tcp"),
+                named_dokodemo("udp4", udp_port, "192.0.2.1:7".parse()?, "udp"),
+            ],
+            "outbounds": [{
+                "tag": "wg-out",
+                "protocol": "wireguard",
+                "settings": {
+                    "noKernelTun": true,
+                    "secretKey": WG_CLIENT_PRIVATE,
+                    "address": ["10.0.0.2"],
+                    "obfs": obfs,
+                    "peers": [{"endpoint": format!("{LOOPBACK}:{server_port}"), "publicKey": server_public, "allowedIPs": ["0.0.0.0/0"]}],
+                },
+            }],
+        }));
+        let server = start(&server_cfg).await?;
+        let client = start(&client_cfg).await?;
+        let res = bounded(label, async {
+            assert_tcp_xor_roundtrip(loopback(tcp_port), &payload(8 * 1024, 80)).await?;
+            assert_udp_xor_roundtrip(loopback(udp_port), &payload(512, 81)).await
+        })
+        .await;
+        finish(res, vec![server, client]).await?;
+    }
+
+    // 2. Phobos SOCKS5 TCP server + client across TLS and STUN masking
+    for masking in ["tls", "stun", "media"] {
+        let [server_port, client_port] = pick_ports::<2>()?;
+        let server_cfg = with_log(json!({
+            "inbounds": [{
+                "tag": "phobos-in",
+                "listen": LOOPBACK,
+                "port": server_port,
+                "protocol": "phobos",
+                "settings": {"key": "phobos-s5-key", "masking": masking, "username": "u", "password": "p"},
+            }],
+            "outbounds": [{
+                "tag": "direct",
+                "protocol": "freedom",
+                "settings": {"redirect": tcp_origin.addr().to_string(), "firewall": [{"action": "allow"}]},
+            }],
+        }));
+        let client_cfg = with_log(json!({
+            "inbounds": [named_dokodemo("in", client_port, "192.0.2.1:7".parse()?, "tcp")],
+            "outbounds": [{
+                "tag": "phobos-out",
+                "protocol": "phobos",
+                "settings": {
+                    "address": LOOPBACK,
+                    "port": server_port,
+                    "key": "phobos-s5-key",
+                    "masking": masking,
+                    "username": "u",
+                    "password": "p",
+                },
+            }],
+        }));
+        let server = start(&server_cfg).await?;
+        let client = start(&client_cfg).await?;
+        let res = bounded(
+            &format!("phobos-socks5-{masking}"),
+            assert_tcp_xor_roundtrip(loopback(client_port), &payload(16 * 1024, 82)),
+        )
+        .await;
+        finish(res, vec![server, client]).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_fedarisha_s3_bypass_tcp_and_udp() -> Result<()> {
+    let tcp_origin = MockTcpServer::xor().await?;
+    let udp_origin = MockUdpServer::xor().await?;
+    let [tcp_port, udp_port] = pick_ports::<2>()?;
+    let temp = tempfile::tempdir()?;
+    let local_dir = temp.path().to_string_lossy().into_owned();
+
+    let server_cfg = with_log(json!({
+        "inbounds": [{
+            "tag": "s3-in",
+            "protocol": "s3bypass",
+            "settings": {
+                "storage": {"type": "local", "localDir": local_dir},
+                "tuning": {"pollIntervalMs": 15, "writeIntervalMs": 10},
+            },
+        }],
+        "outbounds": [
+            {"tag": "tcp", "protocol": "freedom", "settings": {"redirect": tcp_origin.addr().to_string(), "firewall": [{"action": "allow"}]}},
+            {"tag": "udp", "protocol": "freedom", "settings": {"redirect": udp_origin.addr().to_string(), "firewall": [{"action": "allow"}]}},
+        ],
+        "routing": {"rules": [
+            {"type": "field", "network": "tcp", "outboundTag": "tcp"},
+            {"type": "field", "network": "udp", "outboundTag": "udp"},
+        ]},
+    }));
+    let client_cfg = with_log(json!({
+        "inbounds": [
+            named_dokodemo("tcp", tcp_port, "192.0.2.1:7".parse()?, "tcp"),
+            named_dokodemo("udp", udp_port, "192.0.2.1:7".parse()?, "udp"),
+        ],
+        "outbounds": [{
+            "tag": "s3-out",
+            "protocol": "fedarisha",
+            "settings": {
+                "storage": {"type": "local", "localDir": local_dir},
+                "tuning": {"pollIntervalMs": 15, "writeIntervalMs": 10},
+            },
+        }],
+    }));
+    let server = start(&server_cfg).await?;
+    let client = start(&client_cfg).await?;
+    let res = bounded("Fedarisha S3 Bypass TCP+UDP", async {
+        assert_tcp_xor_roundtrip(loopback(tcp_port), &payload(16 * 1024, 90)).await?;
+        assert_udp_xor_roundtrip(loopback(udp_port), &payload(512, 91)).await
+    })
+    .await;
+    finish(res, vec![server, client]).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_tuic_anytls_hysteria1_naive_trusttunnel_shadowtls() -> Result<()> {
+    let tcp_origin = MockTcpServer::xor().await?;
+    let udp_origin = MockUdpServer::xor().await?;
+    let tls_insecure = json!({"enabled": true, "serverName": "localhost", "insecure": true});
+    let freedom_outbounds = || {
+        json!([
+            {"tag": "tcp", "protocol": "freedom", "settings": {"redirect": tcp_origin.addr().to_string(), "firewall": [{"action": "allow"}]}},
+            {"tag": "udp", "protocol": "freedom", "settings": {"redirect": udp_origin.addr().to_string(), "firewall": [{"action": "allow"}]}},
+        ])
+    };
+    let net_rules = || {
+        json!({"rules": [
+            {"type": "field", "network": "tcp", "outboundTag": "tcp"},
+            {"type": "field", "network": "udp", "outboundTag": "udp"},
+        ]})
+    };
+
+    // 1. TUIC v5 (TCP + UDP native & quic modes)
+    for udp_mode in ["native", "quic"] {
+        let [server_port, tcp_port, udp_port] = pick_ports::<3>()?;
+        let uuid = "11111111-2222-3333-4444-555555555555";
+        let server_cfg = with_log(json!({
+            "inbounds": [{
+                "tag": "tuic-in",
+                "listen": LOOPBACK,
+                "port": server_port,
+                "protocol": "tuic",
+                "settings": {
+                    "users": [{"name": "alice", "uuid": uuid, "password": "pw"}],
+                    "tls": tls_insecure,
+                },
+            }],
+            "outbounds": freedom_outbounds(),
+            "routing": net_rules(),
+        }));
+        let client_cfg = with_log(json!({
+            "inbounds": [
+                named_dokodemo("tcp", tcp_port, "192.0.2.1:7".parse()?, "tcp"),
+                named_dokodemo("udp", udp_port, "192.0.2.1:7".parse()?, "udp"),
+            ],
+            "outbounds": [{
+                "tag": "tuic-out",
+                "protocol": "tuic",
+                "settings": {
+                    "address": LOOPBACK,
+                    "port": server_port,
+                    "uuid": uuid,
+                    "password": "pw",
+                    "udp_relay_mode": udp_mode,
+                    "tls": tls_insecure,
+                },
+            }],
+        }));
+        let server = start(&server_cfg).await?;
+        let client = start(&client_cfg).await?;
+        let res = bounded(&format!("TUIC v5 ({udp_mode})"), async {
+            assert_tcp_xor_roundtrip(loopback(tcp_port), &payload(16 * 1024, 101)).await?;
+            assert_udp_xor_roundtrip(loopback(udp_port), &payload(512, 102)).await
+        })
+        .await;
+        finish(res, vec![server, client]).await?;
+    }
+
+    // 2. AnyTLS (TCP multiplexed)
+    {
+        let [server_port, tcp_port] = pick_ports::<2>()?;
+        let server_cfg = with_log(json!({
+            "inbounds": [{
+                "tag": "anytls-in",
+                "listen": LOOPBACK,
+                "port": server_port,
+                "protocol": "anytls",
+                "settings": {
+                    "users": [{"name": "bob", "password": "anytls-secret"}],
+                    "padding_scheme": ["stop=4", "0=16-64"],
+                    "tls": tls_insecure,
+                },
+            }],
+            "outbounds": freedom_outbounds(),
+            "routing": net_rules(),
+        }));
+        let client_cfg = with_log(json!({
+            "inbounds": [named_dokodemo("tcp", tcp_port, "192.0.2.1:7".parse()?, "tcp")],
+            "outbounds": [{
+                "tag": "anytls-out",
+                "protocol": "anytls",
+                "settings": {
+                    "address": LOOPBACK,
+                    "port": server_port,
+                    "password": "anytls-secret",
+                    "tls": tls_insecure,
+                },
+            }],
+        }));
+        let server = start(&server_cfg).await?;
+        let client = start(&client_cfg).await?;
+        let res = bounded(
+            "AnyTLS TCP",
+            assert_tcp_xor_roundtrip(loopback(tcp_port), &payload(16 * 1024, 103)),
+        )
+        .await;
+        finish(res, vec![server, client]).await?;
+    }
+
+    // 3. Hysteria v1 (TCP + UDP with XPlus obfs)
+    {
+        let [server_port, tcp_port, udp_port] = pick_ports::<3>()?;
+        let server_cfg = with_log(json!({
+            "inbounds": [{
+                "tag": "hy1-in",
+                "listen": LOOPBACK,
+                "port": server_port,
+                "protocol": "hysteria",
+                "settings": {
+                    "version": 1,
+                    "auth": "hy1-secret",
+                    "obfs": "xplus-obfs-key",
+                    "up_mbps": 50,
+                    "down_mbps": 100,
+                    "tls": tls_insecure,
+                },
+            }],
+            "outbounds": freedom_outbounds(),
+            "routing": net_rules(),
+        }));
+        let client_cfg = with_log(json!({
+            "inbounds": [
+                named_dokodemo("tcp", tcp_port, "192.0.2.1:7".parse()?, "tcp"),
+                named_dokodemo("udp", udp_port, "192.0.2.1:7".parse()?, "udp"),
+            ],
+            "outbounds": [{
+                "tag": "hy1-out",
+                "protocol": "hysteria",
+                "settings": {
+                    "version": 1,
+                    "address": LOOPBACK,
+                    "port": server_port,
+                    "auth": "hy1-secret",
+                    "obfs": "xplus-obfs-key",
+                    "up_mbps": 50,
+                    "down_mbps": 100,
+                    "tls": tls_insecure,
+                },
+            }],
+        }));
+        let server = start(&server_cfg).await?;
+        let client = start(&client_cfg).await?;
+        let res = bounded("Hysteria v1 TCP+UDP", async {
+            assert_tcp_xor_roundtrip(loopback(tcp_port), &payload(16 * 1024, 104)).await?;
+            assert_udp_xor_roundtrip(loopback(udp_port), &payload(512, 105)).await
+        })
+        .await;
+        finish(res, vec![server, client]).await?;
+    }
+
+    // 4. NaiveProxy (HTTP/2 & HTTP/3)
+    for quic in [false, true] {
+        let [server_port, tcp_port] = pick_ports::<2>()?;
+        let server_cfg = with_log(json!({
+            "inbounds": [{
+                "tag": "naive-in",
+                "listen": LOOPBACK,
+                "port": server_port,
+                "protocol": "naive",
+                "settings": {
+                    "username": "u",
+                    "password": "p",
+                    "quic": quic,
+                    "tls": tls_insecure,
+                },
+            }],
+            "outbounds": freedom_outbounds(),
+            "routing": net_rules(),
+        }));
+        let client_cfg = with_log(json!({
+            "inbounds": [named_dokodemo("tcp", tcp_port, "192.0.2.1:7".parse()?, "tcp")],
+            "outbounds": [{
+                "tag": "naive-out",
+                "protocol": "naive",
+                "settings": {
+                    "address": LOOPBACK,
+                    "port": server_port,
+                    "username": "u",
+                    "password": "p",
+                    "quic": quic,
+                    "tls": tls_insecure,
+                },
+            }],
+        }));
+        let server = start(&server_cfg).await?;
+        let client = start(&client_cfg).await?;
+        let res = bounded(
+            &format!("NaiveProxy (quic={quic})"),
+            assert_tcp_xor_roundtrip(loopback(tcp_port), &payload(16 * 1024, 106)),
+        )
+        .await;
+        finish(res, vec![server, client]).await?;
+    }
+
+    // 5. TrustTunnel (HTTP/2 & HTTP/3 QUIC, TCP + _udp2 UDP)
+    for quic in [false, true] {
+        let [server_port, tcp_port, udp_port] = pick_ports::<3>()?;
+        let server_cfg = with_log(json!({
+            "inbounds": [{
+                "tag": "tt-in",
+                "listen": LOOPBACK,
+                "port": server_port,
+                "protocol": "trusttunnel",
+                "settings": {
+                    "username": "tt",
+                    "password": "pw",
+                    "quic": quic,
+                    "tls": tls_insecure,
+                },
+            }],
+            "outbounds": freedom_outbounds(),
+            "routing": net_rules(),
+        }));
+        let client_cfg = with_log(json!({
+            "inbounds": [
+                named_dokodemo("tcp", tcp_port, "192.0.2.1:7".parse()?, "tcp"),
+                named_dokodemo("udp", udp_port, "192.0.2.1:7".parse()?, "udp"),
+            ],
+            "outbounds": [{
+                "tag": "tt-out",
+                "protocol": "trusttunnel",
+                "settings": {
+                    "address": LOOPBACK,
+                    "port": server_port,
+                    "username": "tt",
+                    "password": "pw",
+                    "quic": quic,
+                    "tls": tls_insecure,
+                },
+            }],
+        }));
+        let server = start(&server_cfg).await?;
+        let client = start(&client_cfg).await?;
+        let res = bounded(&format!("TrustTunnel (quic={quic})"), async {
+            assert_tcp_xor_roundtrip(loopback(tcp_port), &payload(16 * 1024, 107)).await?;
+            assert_udp_xor_roundtrip(loopback(udp_port), &payload(512, 108)).await
+        })
+        .await;
+        finish(res, vec![server, client]).await?;
+    }
+
+    // 6. ShadowTLS v3 (using a local TLS server as the real decoy)
+    {
+        let [decoy_port, server_port, tcp_port] = pick_ports::<3>()?;
+        // Spin up a genuine local TLS server (AnyTLS inbound doubles as a real TLS 1.3 responder).
+        let decoy_cfg = with_log(json!({
+            "inbounds": [{
+                "tag": "decoy-tls",
+                "listen": LOOPBACK,
+                "port": decoy_port,
+                "protocol": "anytls",
+                "settings": {
+                    "users": [{"name": "decoy", "password": "unused"}],
+                    "tls": tls_insecure,
+                },
+            }],
+            "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+        }));
+        let server_cfg = with_log(json!({
+            "inbounds": [{
+                "tag": "stls-in",
+                "listen": LOOPBACK,
+                "port": server_port,
+                "protocol": "shadowtls",
+                "settings": {
+                    "version": 3,
+                    "users": [{"name": "s3", "password": "shadowtls-password"}],
+                    "handshake": {"server": LOOPBACK, "server_port": decoy_port},
+                },
+            }],
+            "outbounds": freedom_outbounds(),
+            "routing": net_rules(),
+        }));
+        let client_cfg = with_log(json!({
+            "inbounds": [named_dokodemo("tcp", tcp_port, "192.0.2.1:7".parse()?, "tcp")],
+            "outbounds": [{
+                "tag": "stls-out",
+                "protocol": "shadowtls",
+                "settings": {
+                    "address": LOOPBACK,
+                    "port": server_port,
+                    "version": 3,
+                    "password": "shadowtls-password",
+                    "tls": tls_insecure,
+                },
+            }],
+        }));
+        let decoy = start(&decoy_cfg).await?;
+        let server = start(&server_cfg).await?;
+        let client = start(&client_cfg).await?;
+        let res = bounded(
+            "ShadowTLS v3 TCP",
+            assert_tcp_xor_roundtrip(loopback(tcp_port), &payload(16 * 1024, 109)),
+        )
+        .await;
+        finish(res, vec![decoy, server, client]).await?;
+    }
+
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // command_test.go
 // ---------------------------------------------------------------------------
@@ -1877,4 +2492,590 @@ async fn test_policy_handshake_timeout() -> Result<()> {
     })
     .await;
     finish(result, vec![instance]).await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_juicity_snell_ssr_ssh_mieru() -> Result<()> {
+    let tcp_origin = MockTcpServer::xor().await?;
+    let udp_origin = MockUdpServer::xor().await?;
+    let tls_insecure = json!({"enabled": true, "serverName": "localhost", "insecure": true});
+    let freedom_outbounds = || {
+        json!([
+            {"tag": "tcp", "protocol": "freedom", "settings": {"redirect": tcp_origin.addr().to_string(), "firewall": [{"action": "allow"}]}},
+            {"tag": "udp", "protocol": "freedom", "settings": {"redirect": udp_origin.addr().to_string(), "firewall": [{"action": "allow"}]}},
+        ])
+    };
+    let net_rules = || {
+        json!({"rules": [
+            {"type": "field", "network": "tcp", "outboundTag": "tcp"},
+            {"type": "field", "network": "udp", "outboundTag": "udp"},
+        ]})
+    };
+
+    // 1. Juicity (QUIC, TCP + UDP)
+    {
+        let [server_port, tcp_port, udp_port] = pick_ports::<3>()?;
+        let uuid = "22222222-3333-4444-5555-666666666666";
+        let server_cfg = with_log(json!({
+            "inbounds": [{
+                "tag": "juicity-in",
+                "listen": LOOPBACK,
+                "port": server_port,
+                "protocol": "juicity",
+                "settings": {
+                    "users": [{"name": "u1", "uuid": uuid, "password": "juicity-pw"}],
+                    "tls": tls_insecure,
+                },
+            }],
+            "outbounds": freedom_outbounds(),
+            "routing": net_rules(),
+        }));
+        let client_cfg = with_log(json!({
+            "inbounds": [
+                named_dokodemo("tcp", tcp_port, "192.0.2.1:7".parse()?, "tcp"),
+                named_dokodemo("udp", udp_port, "192.0.2.1:7".parse()?, "udp"),
+            ],
+            "outbounds": [{
+                "tag": "juicity-out",
+                "protocol": "juicity",
+                "settings": {
+                    "address": LOOPBACK,
+                    "port": server_port,
+                    "uuid": uuid,
+                    "password": "juicity-pw",
+                    "tls": tls_insecure,
+                },
+            }],
+        }));
+        let server = start(&server_cfg).await?;
+        let client = start(&client_cfg).await?;
+        let res = bounded("Juicity TCP+UDP", async {
+            assert_tcp_xor_roundtrip(loopback(tcp_port), &payload(16 * 1024, 201)).await?;
+            assert_udp_xor_roundtrip(loopback(udp_port), &payload(512, 202)).await
+        })
+        .await;
+        finish(res, vec![server, client]).await?;
+    }
+
+    // 2. Snell v4 with HTTP obfs (TCP + UDP)
+    {
+        let [server_port, tcp_port, udp_port] = pick_ports::<3>()?;
+        let server_cfg = with_log(json!({
+            "inbounds": [{
+                "tag": "snell-in",
+                "listen": LOOPBACK,
+                "port": server_port,
+                "protocol": "snell",
+                "settings": {
+                    "psk": "snell-secret-psk",
+                    "version": 4,
+                    "cipher": "chacha20-poly1305",
+                    "obfs": "http",
+                },
+            }],
+            "outbounds": freedom_outbounds(),
+            "routing": net_rules(),
+        }));
+        let client_cfg = with_log(json!({
+            "inbounds": [
+                named_dokodemo("tcp", tcp_port, "192.0.2.1:7".parse()?, "tcp"),
+                named_dokodemo("udp", udp_port, "192.0.2.1:7".parse()?, "udp"),
+            ],
+            "outbounds": [{
+                "tag": "snell-out",
+                "protocol": "snell",
+                "settings": {
+                    "address": LOOPBACK,
+                    "port": server_port,
+                    "psk": "snell-secret-psk",
+                    "version": 4,
+                    "cipher": "chacha20-poly1305",
+                    "obfs": "http",
+                    "obfsHost": "www.example.com",
+                },
+            }],
+        }));
+        let server = start(&server_cfg).await?;
+        let client = start(&client_cfg).await?;
+        let res = bounded("Snell TCP+UDP", async {
+            assert_tcp_xor_roundtrip(loopback(tcp_port), &payload(16 * 1024, 203)).await?;
+            assert_udp_xor_roundtrip(loopback(udp_port), &payload(512, 204)).await
+        })
+        .await;
+        finish(res, vec![server, client]).await?;
+    }
+
+    // 3. ShadowsocksR (aes-256-cfb + auth_aes128_sha1 + tls1.2_ticket_auth, TCP + UDP)
+    {
+        let [server_port, tcp_port, udp_port] = pick_ports::<3>()?;
+        let server_cfg = with_log(json!({
+            "inbounds": [{
+                "tag": "ssr-in",
+                "listen": LOOPBACK,
+                "port": server_port,
+                "protocol": "ssr",
+                "settings": {
+                    "method": "aes-256-cfb",
+                    "password": "ssr-password",
+                    "protocol": "auth_aes128_sha1",
+                    "obfs": "tls1.2_ticket_auth",
+                },
+            }],
+            "outbounds": freedom_outbounds(),
+            "routing": net_rules(),
+        }));
+        let client_cfg = with_log(json!({
+            "inbounds": [
+                named_dokodemo("tcp", tcp_port, "192.0.2.1:7".parse()?, "tcp"),
+                named_dokodemo("udp", udp_port, "192.0.2.1:7".parse()?, "udp"),
+            ],
+            "outbounds": [{
+                "tag": "ssr-out",
+                "protocol": "shadowsocksr",
+                "settings": {
+                    "address": LOOPBACK,
+                    "port": server_port,
+                    "method": "aes-256-cfb",
+                    "password": "ssr-password",
+                    "protocol": "auth_aes128_sha1",
+                    "obfs": "tls1.2_ticket_auth",
+                    "obfsParam": "cloudfront.net",
+                },
+            }],
+        }));
+        let server = start(&server_cfg).await?;
+        let client = start(&client_cfg).await?;
+        let res = bounded("SSR TCP+UDP", async {
+            assert_tcp_xor_roundtrip(loopback(tcp_port), &payload(16 * 1024, 205)).await?;
+            assert_udp_xor_roundtrip(loopback(udp_port), &payload(512, 206)).await
+        })
+        .await;
+        finish(res, vec![server, client]).await?;
+    }
+
+    // 4. SSH-2.0 (curve25519-sha256 + ssh-ed25519 + aes256-ctr + hmac-sha2-256, TCP)
+    {
+        let [server_port, tcp_port] = pick_ports::<2>()?;
+        let server_cfg = with_log(json!({
+            "inbounds": [{
+                "tag": "ssh-in",
+                "listen": LOOPBACK,
+                "port": server_port,
+                "protocol": "ssh",
+                "settings": {
+                    "user": "tunnel",
+                    "password": "ssh-secret-password",
+                },
+            }],
+            "outbounds": freedom_outbounds(),
+            "routing": net_rules(),
+        }));
+        let client_cfg = with_log(json!({
+            "inbounds": [named_dokodemo("tcp", tcp_port, "192.0.2.1:7".parse()?, "tcp")],
+            "outbounds": [{
+                "tag": "ssh-out",
+                "protocol": "ssh",
+                "settings": {
+                    "address": LOOPBACK,
+                    "port": server_port,
+                    "user": "tunnel",
+                    "password": "ssh-secret-password",
+                },
+            }],
+        }));
+        let server = start(&server_cfg).await?;
+        let client = start(&client_cfg).await?;
+        let res = bounded(
+            "SSH-2.0 direct-tcpip",
+            assert_tcp_xor_roundtrip(loopback(tcp_port), &payload(16 * 1024, 207)),
+        )
+        .await;
+        finish(res, vec![server, client]).await?;
+    }
+
+    // 5. Mieru (multiplexed XChaCha20-Poly1305, TCP + UDP)
+    {
+        let [server_port, tcp_port, udp_port] = pick_ports::<3>()?;
+        let server_cfg = with_log(json!({
+            "inbounds": [{
+                "tag": "mieru-in",
+                "listen": LOOPBACK,
+                "port": server_port,
+                "protocol": "mieru",
+                "settings": {
+                    "users": [{"user": "alice", "pass": "mieru-pw"}],
+                },
+            }],
+            "outbounds": freedom_outbounds(),
+            "routing": net_rules(),
+        }));
+        let client_cfg = with_log(json!({
+            "inbounds": [
+                named_dokodemo("tcp", tcp_port, "192.0.2.1:7".parse()?, "tcp"),
+                named_dokodemo("udp", udp_port, "192.0.2.1:7".parse()?, "udp"),
+            ],
+            "outbounds": [{
+                "tag": "mieru-out",
+                "protocol": "mieru",
+                "settings": {
+                    "address": LOOPBACK,
+                    "port": server_port,
+                    "username": "alice",
+                    "password": "mieru-pw",
+                },
+            }],
+        }));
+        let server = start(&server_cfg).await?;
+        let client = start(&client_cfg).await?;
+        let res = bounded("Mieru TCP+UDP", async {
+            assert_tcp_xor_roundtrip(loopback(tcp_port), &payload(16 * 1024, 208)).await?;
+            assert_udp_xor_roundtrip(loopback(udp_port), &payload(512, 209)).await
+        })
+        .await;
+        finish(res, vec![server, client]).await?;
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_dns_tunnels_all_six() -> Result<()> {
+    let tcp_origin = MockTcpServer::xor().await?;
+    let udp_origin = MockUdpServer::xor().await?;
+    let freedom_outbounds = || {
+        json!([
+            {"tag": "tcp", "protocol": "freedom", "settings": {"redirect": tcp_origin.addr().to_string(), "firewall": [{"action": "allow"}]}},
+            {"tag": "udp", "protocol": "freedom", "settings": {"redirect": udp_origin.addr().to_string(), "firewall": [{"action": "allow"}]}},
+        ])
+    };
+    let net_rules = || {
+        json!({"rules": [
+            {"type": "field", "network": "tcp", "outboundTag": "tcp"},
+            {"type": "field", "network": "udp", "outboundTag": "udp"},
+        ]})
+    };
+
+    // Derive deterministic Ed25519 keypair for Soar test.
+    let soar_seed = [0x42u8; 32];
+    let soar_kp = ring::signature::Ed25519KeyPair::from_seed_unchecked(&soar_seed).unwrap();
+    let soar_priv_hex = hex::encode(soar_seed);
+    let soar_pub_hex = hex::encode(ring::signature::KeyPair::public_key(&soar_kp).as_ref());
+
+    // Derive deterministic X25519 keypair for DNSTT test.
+    let dnstt_priv = [0x24u8; 32];
+    let dnstt_pub = x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(dnstt_priv));
+    let dnstt_priv_hex = hex::encode(dnstt_priv);
+    let dnstt_pub_hex = hex::encode(dnstt_pub.as_bytes());
+
+    let cases = [
+        (
+            "dnstt",
+            "dnstt",
+            json!({"domain": "t.dnstt.test", "privateKey": dnstt_priv_hex, "recordType": "TXT"}),
+            json!({"domain": "t.dnstt.test", "pubkey": dnstt_pub_hex, "recordType": "TXT"}),
+        ),
+        (
+            "vaydns",
+            "vaydns",
+            json!({"domain": "v.vaydns.test", "key": "vay-psk", "recordType": "NULL"}),
+            json!({"domain": "v.vaydns.test", "key": "vay-psk", "recordType": "NULL"}),
+        ),
+        (
+            "slipstream",
+            "slipstream",
+            json!({"domain": "s.slip.test", "key": "slip-psk", "recordType": "AAAA"}),
+            json!({"domain": "s.slip.test", "key": "slip-psk", "recordType": "AAAA", "authoritative": true, "congestionControl": "bbr"}),
+        ),
+        (
+            "masterdns",
+            "stormdns",
+            json!({"domains": ["m1.master.test", "m2.master.test"], "mkey": "master-secret", "encryption": 4}),
+            json!({"domains": ["m1.master.test", "m2.master.test"], "mkey": "master-secret", "encryption": 4}),
+        ),
+        (
+            "cottendns",
+            "cottendns",
+            json!({"domain": "c.cotten.test", "mkey": "cotten-secret", "encryption": 5}),
+            json!({"domain": "c.cotten.test", "mkey": "cotten-secret", "encryption": 5}),
+        ),
+        (
+            "soar",
+            "soar",
+            json!({"zone": "z.soar.test", "privateKey": soar_priv_hex}),
+            json!({"zone": "z.soar.test", "pubkey": soar_pub_hex}),
+        ),
+    ];
+
+    for (idx, (srv_proto, cli_proto, srv_settings, mut cli_settings)) in
+        cases.into_iter().enumerate()
+    {
+        let [dns_port, tcp_port, udp_port] = pick_ports::<3>()?;
+        cli_settings
+            .as_object_mut()
+            .unwrap()
+            .insert("resolvers".into(), json!([format!("{LOOPBACK}:{dns_port}")]));
+
+        let server_cfg = with_log(json!({
+            "inbounds": [{
+                "tag": format!("{srv_proto}-in"),
+                "listen": LOOPBACK,
+                "port": dns_port,
+                "protocol": srv_proto,
+                "settings": srv_settings,
+            }],
+            "outbounds": freedom_outbounds(),
+            "routing": net_rules(),
+        }));
+        let client_cfg = with_log(json!({
+            "inbounds": [
+                named_dokodemo("tcp", tcp_port, "192.0.2.1:7".parse()?, "tcp"),
+                named_dokodemo("udp", udp_port, "192.0.2.1:7".parse()?, "udp"),
+            ],
+            "outbounds": [{
+                "tag": format!("{cli_proto}-out"),
+                "protocol": cli_proto,
+                "settings": cli_settings,
+            }],
+        }));
+        let server = start(&server_cfg).await?;
+        let client = start(&client_cfg).await?;
+        let res = bounded(&format!("DNS tunnel {srv_proto}/{cli_proto}"), async {
+            assert_tcp_xor_roundtrip(loopback(tcp_port), &payload(4096, 220 + idx as u8)).await?;
+            assert_udp_xor_roundtrip(loopback(udp_port), &payload(180, 230 + idx as u8)).await
+        })
+        .await;
+        finish(res, vec![server, client]).await?;
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_webrtc_vk_tunnels_all_seven() -> Result<()> {
+    let tcp_origin = MockTcpServer::xor().await?;
+    let udp_origin = MockUdpServer::xor().await?;
+    let freedom_outbounds = || {
+        json!([
+            {"tag": "tcp", "protocol": "freedom", "settings": {"redirect": tcp_origin.addr().to_string(), "firewall": [{"action": "allow"}]}},
+            {"tag": "udp", "protocol": "freedom", "settings": {"redirect": udp_origin.addr().to_string(), "firewall": [{"action": "allow"}]}},
+        ])
+    };
+    let net_rules = || {
+        json!({"rules": [
+            {"type": "field", "network": "tcp", "outboundTag": "tcp"},
+            {"type": "field", "network": "udp", "outboundTag": "udp"},
+        ]})
+    };
+
+    let cases = [
+        ("mrtt", "mrtt", json!({"password": "mrtt-pw", "nativeSrtp": "wrap"}), json!({"password": "mrtt-pw", "nativeSrtp": "wrap"})),
+        ("mrtt", "mrtt", json!({"password": "mrtt-tcp", "turnTransport": "tcp"}), json!({"password": "mrtt-tcp", "turnTransport": "tcp"})),
+        ("qwdtt", "qwdtt", json!({"password": "qwdtt-pw"}), json!({"password": "qwdtt-pw"})),
+        ("wdtt-plus", "wdttplus", json!({"password": "wdtt-pw"}), json!({"password": "wdtt-pw"})),
+        ("csqtt", "csqtt", json!({"password": "csqtt-26-pw", "nativeSrtp": "dtls"}), json!({"password": "csqtt-26-pw", "nativeSrtp": "dtls"})),
+        ("freeturn", "freeturn", json!({"password": "turn-pw"}), json!({"password": "turn-pw"})),
+        ("olcrtc", "olcrtc", json!({"password": "olc-pw"}), json!({"password": "olc-pw"})),
+        ("openflux", "openflux", json!({"password": "flux-pw", "turnTransport": "tcp"}), json!({"password": "flux-pw", "turnTransport": "tcp"})),
+    ];
+
+    for (idx, (srv_proto, cli_proto, srv_settings, mut cli_settings)) in
+        cases.into_iter().enumerate()
+    {
+        let [srv_port, tcp_port, udp_port] = pick_ports::<3>()?;
+        let obj = cli_settings.as_object_mut().unwrap();
+        obj.insert("address".into(), json!(LOOPBACK));
+        obj.insert("port".into(), json!(srv_port));
+
+        let server_cfg = with_log(json!({
+            "inbounds": [{
+                "tag": format!("{srv_proto}-in"),
+                "listen": LOOPBACK,
+                "port": srv_port,
+                "protocol": srv_proto,
+                "settings": srv_settings,
+            }],
+            "outbounds": freedom_outbounds(),
+            "routing": net_rules(),
+        }));
+        let client_cfg = with_log(json!({
+            "inbounds": [
+                named_dokodemo("tcp", tcp_port, "192.0.2.1:7".parse()?, "tcp"),
+                named_dokodemo("udp", udp_port, "192.0.2.1:7".parse()?, "udp"),
+            ],
+            "outbounds": [{
+                "tag": format!("{cli_proto}-out"),
+                "protocol": cli_proto,
+                "settings": cli_settings,
+            }],
+        }));
+        let server = start(&server_cfg).await?;
+        let client = start(&client_cfg).await?;
+        let res = bounded(&format!("WebRTC/VK {srv_proto}/{cli_proto} #{idx}"), async {
+            assert_tcp_xor_roundtrip(loopback(tcp_port), &payload(16 * 1024, 240 + idx as u8)).await?;
+            assert_udp_xor_roundtrip(loopback(udp_port), &payload(512, 248 + idx as u8)).await
+        })
+        .await;
+        finish(res, vec![server, client]).await?;
+    }
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn test_singbox_config_selector_urltest_clash_api() -> Result<()> {
+    let origin_xor = MockTcpServer::xor().await?;
+    let origin_echo = MockTcpServer::echo().await?;
+    let [sel_port, auto_port, api_port] = pick_ports::<3>()?;
+
+    // Pure sing-box JSON format!
+    let singbox_json = json!({
+        "log": {"level": "warning"},
+        "experimental": {
+            "clash_api": {
+                "external_controller": format!("{LOOPBACK}:{api_port}"),
+                "secret": "singbox-secret",
+                "default_mode": "rule"
+            }
+        },
+        "inbounds": [
+            {
+                "type": "direct",
+                "tag": "in-sel",
+                "listen": LOOPBACK,
+                "listen_port": sel_port,
+                "network": "tcp",
+                "override_address": "192.0.2.1",
+                "override_port": 7
+            },
+            {
+                "type": "direct",
+                "tag": "in-auto",
+                "listen": LOOPBACK,
+                "listen_port": auto_port,
+                "network": "tcp",
+                "override_address": "192.0.2.2",
+                "override_port": 7
+            }
+        ],
+        "outbounds": [
+            {
+                "type": "selector",
+                "tag": "select",
+                "outbounds": ["node-xor", "node-echo"],
+                "default": "node-xor"
+            },
+            {
+                "type": "urltest",
+                "tag": "auto",
+                "outbounds": ["node-xor", "node-echo"],
+                "url": format!("http://{}/", origin_echo.addr()),
+                "interval": "30s",
+                "tolerance": 50
+            },
+            {
+                "type": "direct",
+                "tag": "node-xor",
+                "redirect": origin_xor.addr().to_string()
+            },
+            {
+                "type": "direct",
+                "tag": "node-echo",
+                "redirect": origin_echo.addr().to_string()
+            },
+            {
+                "type": "block",
+                "tag": "block"
+            }
+        ],
+        "route": {
+            "rules": [
+                {"inbound": "in-auto", "outbound": "auto"}
+            ],
+            "final": "select"
+        }
+    });
+
+    assert!(xray_config::is_singbox_json(&singbox_json));
+    let translated = xray_config::translate_if_singbox(singbox_json);
+    let instance = start(&translated).await?;
+
+    let res = bounded("sing-box selector + urltest + clash_api", async {
+        // 1. Selector defaults to node-xor.
+        assert_tcp_xor_roundtrip(loopback(sel_port), &payload(4096, 77)).await?;
+
+        // 2. Clash API rejects unauthorized request.
+        let http = reqwest::Client::new();
+        let base = format!("http://{LOOPBACK}:{api_port}");
+        let unauth = http.get(format!("{base}/version")).send().await?;
+        ensure!(unauth.status() == reqwest::StatusCode::UNAUTHORIZED);
+
+        // 3. Clash API /version, /configs, /proxies, /rules, /connections.
+        let ver_bytes = http
+            .get(format!("{base}/version"))
+            .bearer_auth("singbox-secret")
+            .send()
+            .await?
+            .bytes()
+            .await?;
+        let ver: serde_json::Value = serde_json::from_slice(&ver_bytes)?;
+        ensure!(ver["premium"] == true);
+
+        let proxies_bytes = http
+            .get(format!("{base}/proxies"))
+            .bearer_auth("singbox-secret")
+            .send()
+            .await?
+            .bytes()
+            .await?;
+        let proxies: serde_json::Value = serde_json::from_slice(&proxies_bytes)?;
+        ensure!(proxies["proxies"]["select"]["now"] == "node-xor");
+        ensure!(proxies["proxies"]["auto"]["type"] == "URLTest");
+
+        // 4. Live-switch selector to node-echo via PUT /proxies/select.
+        let sw = http
+            .put(format!("{base}/proxies/select"))
+            .bearer_auth("singbox-secret")
+            .header("content-type", "application/json")
+            .body(serde_json::to_vec(&json!({"name": "node-echo"}))?)
+            .send()
+            .await?;
+        ensure!(sw.status() == reqwest::StatusCode::NO_CONTENT);
+
+        // Verify traffic now hits the echo server instead of XOR!
+        let sample = payload(2048, 88);
+        let mut s = tokio::net::TcpStream::connect(loopback(sel_port)).await?;
+        s.write_all(&sample).await?;
+        s.shutdown().await?;
+        let mut echoed = Vec::new();
+        s.read_to_end(&mut echoed).await?;
+        ensure!(echoed == sample, "selector did not switch live to node-echo");
+
+        // 5. Verify urltest outbound routes cleanly.
+        let mut s2 = tokio::net::TcpStream::connect(loopback(auto_port)).await?;
+        let msg = b"urltest-probe-data";
+        s2.write_all(msg).await?;
+        s2.shutdown().await?;
+        let mut resp2 = Vec::new();
+        s2.read_to_end(&mut resp2).await?;
+        ensure!(resp2.len() == msg.len(), "urltest did not forward stream");
+
+        // 6. Verify /proxies/node-echo/delay returns a valid positive RTT.
+        let delay_bytes = http
+            .get(format!(
+                "{base}/proxies/node-echo/delay?url=http://{}/&timeout=2000",
+                origin_echo.addr()
+            ))
+            .bearer_auth("singbox-secret")
+            .send()
+            .await?
+            .bytes()
+            .await?;
+        let delay: serde_json::Value = serde_json::from_slice(&delay_bytes)?;
+        ensure!(delay["delay"].as_u64().is_some_and(|d| d >= 1));
+
+        Ok(())
+    })
+    .await;
+
+    finish(res, vec![instance]).await
 }

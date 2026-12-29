@@ -655,6 +655,33 @@ impl Instance {
         }
         self.registry.refresh_router_tags();
 
+        // Start sing-box / Clash REST API if configured under `experimental.clash_api`.
+        #[cfg(feature = "singbox")]
+        if let Some(exp) = &config.Experimental
+            && let Some(clash_cfg) = &exp.ClashApi
+            && !clash_cfg.ExternalController.is_empty()
+        {
+            crate::clash_api::start(
+                clash_cfg,
+                &config,
+                self.registry.clone(),
+                self.dispatcher.clone(),
+                self.cancel.clone(),
+            )
+            .await?;
+        }
+        #[cfg(not(feature = "singbox"))]
+        if config
+            .Experimental
+            .as_ref()
+            .and_then(|e| e.ClashApi.as_ref())
+            .is_some_and(|c| !c.ExternalController.is_empty())
+        {
+            return Err(XrayError::Unsupported(
+                "clash_api disabled in this build (enable feature `singbox`)".into(),
+            ));
+        }
+
         // Bind and start all inbound listeners last.
         for inbound in &config.InboundConfigs {
             let ctx = self.proxy_context(SendThrough::None);

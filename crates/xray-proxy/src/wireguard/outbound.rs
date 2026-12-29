@@ -5,8 +5,8 @@ use super::{
     netstack::{self, Dialer},
 };
 use crate::{Dispatcher, OutboundHandler, ProxyBuildContext, tun::device::Tun as TunDevice};
+use super::noise::dst_address;
 use async_trait::async_trait;
-use boringtun::noise::Tunn;
 use bytes::Bytes;
 use hickory_proto::{
     op::{Message, Query, ResponseCode},
@@ -285,7 +285,7 @@ impl Outbound {
                                         _ = stop_read.cancelled() => break,
                                         result = tun_read.ReadPacket(&mut buf) => match result {
                                             Ok(n) if n > 0 => {
-                                                let Some(dst) = Tunn::dst_address(&buf[..n]) else {
+                                                let Some(dst) = dst_address(&buf[..n]) else {
                                                     continue;
                                                 };
                                                 let Some(index) = route_config.route(dst) else {
@@ -615,7 +615,7 @@ mod tests {
         device::Device,
         netstack::{self, Accepted, Role},
     };
-    use boringtun::x25519::{PublicKey, StaticSecret};
+    use x25519_dalek::{PublicKey, StaticSecret};
     use bytes::Bytes;
     use hickory_proto::{
         op::MessageType,

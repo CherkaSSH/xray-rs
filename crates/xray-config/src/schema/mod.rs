@@ -157,6 +157,8 @@ merged_config! {
         pub Reverse: Option<Value>,
         #[serde(rename = "transport")]
         pub Transport: Option<BTreeMap<String, Value>>,
+        #[serde(rename = "experimental")]
+        pub Experimental: Option<ExperimentalConfig>,
     }
     raw XrayConfigRaw;
     merge |raw, out, keys| {

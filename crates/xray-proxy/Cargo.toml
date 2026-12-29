@@ -10,7 +10,23 @@ workspace = true
 
 [features]
 default = ["full"]
-full = ["xray-common/full", "xray-config/full", "xray-transport/full"]
+full = [
+    "xray-common/full",
+    "xray-config/full",
+    "xray-transport/full",
+    "proto-wg-obfs",
+    "proto-s3-bypass",
+    "proto-tls-quic",
+    "proto-dns-tunnels",
+    "proto-rtc-tunnels",
+    "singbox",
+]
+proto-wg-obfs = []
+proto-s3-bypass = ["dep:flate2", "dep:reqwest", "dep:time"]
+proto-tls-quic = ["dep:h2", "dep:rcgen", "dep:rustls-pemfile", "dep:tokio-rustls", "dep:webpki-roots"]
+proto-dns-tunnels = ["dep:reqwest", "dep:rcgen", "dep:rustls-pemfile", "dep:tokio-rustls", "dep:webpki-roots"]
+proto-rtc-tunnels = []
+singbox = []
 low-mem = ["xray-common/low-mem"]
 
 [dependencies]
@@ -18,14 +34,16 @@ aes.workspace = true
 aes-gcm.workspace = true
 async-trait.workspace = true
 base64.workspace = true
+blake2.workspace = true
 blake3.workspace = true
-boringtun.workspace = true
 bytes.workspace = true
 chacha20.workspace = true
 chacha20poly1305.workspace = true
 crc32fast.workspace = true
 dashmap.workspace = true
+flate2 = { workspace = true, optional = true }
 futures-util.workspace = true
+h2 = { workspace = true, optional = true }
 h3.workspace = true
 h3-quinn.workspace = true
 hex.workspace = true
@@ -45,9 +63,12 @@ pin-project-lite.workspace = true
 prost.workspace = true
 quinn.workspace = true
 rand.workspace = true
+rcgen = { workspace = true, optional = true }
 regex.workspace = true
+reqwest = { workspace = true, optional = true }
 ring.workspace = true
 rustls.workspace = true
+rustls-pemfile = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
 sha1.workspace = true
@@ -56,11 +77,14 @@ sha3.workspace = true
 smoltcp.workspace = true
 socket2.workspace = true
 subtle.workspace = true
+time = { workspace = true, optional = true }
 tokio.workspace = true
+tokio-rustls = { workspace = true, optional = true }
 tokio-util.workspace = true
 tracing.workspace = true
 url.workspace = true
 uuid.workspace = true
+webpki-roots = { workspace = true, optional = true }
 x25519-dalek.workspace = true
 xray-common = { workspace = true, default-features = false }
 xray-config = { workspace = true, default-features = false }
@@ -71,4 +95,5 @@ zeroize.workspace = true
 nix.workspace = true
 
 [dev-dependencies]
+boringtun.workspace = true
 tempfile.workspace = true

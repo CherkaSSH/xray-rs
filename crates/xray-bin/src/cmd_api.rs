@@ -732,6 +732,8 @@ pub(crate) fn typed_json_with_type(tm: &TypedMessage, insert_type_info: bool) ->
                                     .map(|v| Value::String(v.clone()))
                                     .collect::<Vec<_>>(),
                             );
+                            put_str(&mut entry, "relayKey", &peer.relay_key);
+                            put_str(&mut entry, "relayPath", &peer.relay_path);
                             Value::Object(entry)
                         })
                         .collect::<Vec<_>>(),
@@ -756,6 +758,14 @@ pub(crate) fn typed_json_with_type(tm: &TypedMessage, insert_type_info: bool) ->
                         .map(|v| Value::String(v.clone()))
                         .collect::<Vec<_>>(),
                 );
+                if !value.amnezia_options.is_empty() {
+                    let opts = value
+                        .amnezia_options
+                        .iter()
+                        .map(|(k, v)| (k.clone(), Value::String(v.clone())))
+                        .collect();
+                    map.insert("amneziaOptions".into(), Value::Object(opts));
+                }
             }
         }
         "xray.transport.internet.raw.Config" => {

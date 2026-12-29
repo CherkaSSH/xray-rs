@@ -1,3 +1,5 @@
+#[cfg(feature = "singbox")]
+pub mod clash_api;
 #[cfg(feature = "commander")]
 pub mod commander;
 pub mod dispatcher;

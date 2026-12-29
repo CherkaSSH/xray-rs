@@ -229,7 +229,11 @@ impl InboundDetourConfig {
     }
 
     pub fn validate(&self) -> Result<()> {
-        if self.Protocol != "tun" && !self.ListenOn.starts_with(['/', '@']) {
+        if !matches!(
+            self.Protocol.as_str(),
+            "tun" | "fedarisha" | "s3bypass" | "s3-bypass"
+        ) && !self.ListenOn.starts_with(['/', '@'])
+        {
             require(!self.PortList.0.is_empty(), "missing inbound port")?;
             require(
                 matches!(self.ListenOn.as_str(), "" | "localhost")
@@ -259,7 +263,7 @@ impl InboundDetourConfig {
             "http" => {
                 self.settings_as::<HTTPServerConfig>()?;
             }
-            "dokodemo-door" | "tunnel" => {
+            "dokodemo-door" | "tunnel" | "redirect" | "tproxy" => {
                 let c: DokodemoConfig = self.settings_as()?;
                 networks(&c.Network)?;
                 require(
@@ -315,14 +319,97 @@ impl InboundDetourConfig {
             "shadowsocks" | "shadowsocks-2022" | "shadowsocks_2022" => {
                 self.settings_as::<ShadowsocksServerConfig>()?.validate()?
             }
-            "wireguard" => self.settings_as::<WireGuardConfig>()?.validate()?,
+            "wireguard" | "amneziawg" | "awg" => {
+                self.settings_as::<WireGuardConfig>()?.validate()?
+            }
+            "phobos" => self.settings_as::<PhobosServerConfig>()?.validate()?,
+            "fedarisha" | "s3bypass" | "s3-bypass" => {
+                self.settings_as::<FedarishaServerConfig>()?.validate()?
+            }
             "tun" => {
                 self.settings_as::<TunConfig>()?;
             }
-            "hysteria" => require(
-                self.settings_as::<HysteriaServerConfig>()?.Version == 2,
-                "Hysteria requires version 2",
-            )?,
+            "hysteria" | "hysteria2" => {
+                let v = self.settings_as::<HysteriaServerConfig>()?.Version;
+                require(v == 0 || v == 1 || v == 2, "Hysteria requires version 1 or 2")?;
+            }
+            "hysteria1" => {
+                let _ = self.settings_as::<Hysteria1ServerConfig>()?;
+            }
+            "tuic" => {
+                let c = self.settings_as::<TuicServerConfig>()?;
+                require(!c.Users.is_empty(), "TUIC server requires at least one user")?;
+                for u in &c.Users {
+                    check_id(&u.UUID)?;
+                }
+            }
+            "anytls" => {
+                let c = self.settings_as::<AnyTlsServerConfig>()?;
+                require(!c.Users.is_empty(), "AnyTLS server requires at least one user")?;
+                require(
+                    c.Users.iter().all(|u| !u.Password.is_empty()),
+                    "AnyTLS user password required",
+                )?;
+            }
+            "shadowtls" => {
+                let c = self.settings_as::<ShadowTlsServerConfig>()?;
+                let v = if c.Version == 0 { 3 } else { c.Version };
+                require(matches!(v, 1..=3), "ShadowTLS version must be 1, 2, or 3")?;
+                require(
+                    !c.Handshake.Server.is_empty() && c.Handshake.Port != 0,
+                    "ShadowTLS handshake server and port required",
+                )?;
+                if v >= 2 {
+                    require(
+                        !c.Password.is_empty() || !c.Users.is_empty(),
+                        "ShadowTLS v2/v3 requires password or users",
+                    )?;
+                }
+            }
+            "naive" => {
+                let _ = self.settings_as::<NaiveServerConfig>()?;
+            }
+            "trusttunnel" => {
+                let _ = self.settings_as::<TrustTunnelServerConfig>()?;
+            }
+            "juicity" => {
+                let c = self.settings_as::<JuicityServerConfig>()?;
+                require(!c.Users.is_empty(), "Juicity server requires users")?;
+                for u in &c.Users {
+                    check_id(&u.UUID)?;
+                }
+            }
+            "snell" => {
+                let c = self.settings_as::<SnellServerConfig>()?;
+                require(!c.PSK.is_empty(), "Snell server requires psk")?;
+            }
+            "shadowsocksr" | "ssr" => {
+                let c = self.settings_as::<ShadowsocksRServerConfig>()?;
+                require(!c.Password.is_empty(), "ShadowsocksR password required")?;
+            }
+            "ssh" => {
+                let _ = self.settings_as::<SshServerConfig>()?;
+            }
+            "mieru" => {
+                let c = self.settings_as::<MieruServerConfig>()?;
+                require(
+                    !c.Users.is_empty() || !c.Username.is_empty(),
+                    "Mieru server requires users",
+                )?;
+            }
+            "dnstt" | "vaydns" | "slipstream" | "masterdns" | "stormdns" | "cottendns"
+            | "soar" => {
+                let c: DnsTunnelServerConfig = self.settings_as()?;
+                require(
+                    !c.Domain.is_empty() || !c.Domains.is_empty(),
+                    "DNS tunnel inbound requires domain or domains",
+                )?;
+                require(c.Encryption <= 5, "DNS tunnel encryption method must be 0..=5")?;
+            }
+            "mrtt" | "qwdtt" | "wdtt-plus" | "wdttplus" | "csqtt" | "freeturn" | "olcrtc"
+            | "openflux" => {
+                self.settings_as::<RtcTunnelServerConfig>()?;
+            }
             "masque" => self.settings_as::<MasqueServerConfig>()?.validate()?,
             name => {
                 return Err(XrayError::Config(format!(
@@ -486,7 +573,11 @@ impl OutboundDetourConfig {
                 })
             }
             "socks" | "http" => self.remotes(|_, _: &PasswordAccount| Ok(())),
-            "wireguard" => self.settings_as::<WireGuardConfig>()?.validate(),
+            "wireguard" | "amneziawg" | "awg" => self.settings_as::<WireGuardConfig>()?.validate(),
+            "phobos" => self.settings_as::<PhobosClientConfig>()?.validate(),
+            "fedarisha" | "s3bypass" | "s3-bypass" => {
+                self.settings_as::<FedarishaClientConfig>()?.validate()
+            }
             "dns" => self.settings_as::<DNSOutboundConfig>()?.validate(),
             "freedom" | "direct" => self.settings_as::<FreedomConfig>()?.validate(),
             "blackhole" | "block" => {
@@ -496,10 +587,103 @@ impl OutboundDetourConfig {
                 Ok(())
             }
             "loopback" => self.settings_as::<LoopbackConfig>().map(|_| ()),
-            "hysteria" => require(
-                self.settings_as::<HysteriaClientConfig>()?.Version == 2,
-                "Hysteria requires version 2",
-            ),
+            "hysteria" | "hysteria2" => {
+                let v = self.settings_as::<HysteriaClientConfig>()?.Version;
+                require(v == 0 || v == 1 || v == 2, "Hysteria requires version 1 or 2")
+            }
+            "hysteria1" => {
+                let c = self.settings_as::<Hysteria1ClientConfig>()?;
+                require(!c.Address.is_empty() && c.Port != 0, "Hysteria v1 requires address and port")
+            }
+            "tuic" => {
+                let c = self.settings_as::<TuicClientConfig>()?;
+                require(!c.Address.is_empty() && c.Port != 0, "TUIC requires address and port")?;
+                check_id(&c.UUID)
+            }
+            "anytls" => {
+                let c = self.settings_as::<AnyTlsClientConfig>()?;
+                require(
+                    !c.Address.is_empty() && c.Port != 0 && !c.Password.is_empty(),
+                    "AnyTLS requires address, port, and password",
+                )
+            }
+            "shadowtls" => {
+                let c = self.settings_as::<ShadowTlsClientConfig>()?;
+                let v = if c.Version == 0 { 3 } else { c.Version };
+                require(matches!(v, 1..=3), "ShadowTLS version must be 1, 2, or 3")?;
+                require(!c.Address.is_empty() && c.Port != 0, "ShadowTLS requires address and port")?;
+                if v >= 2 {
+                    require(!c.Password.is_empty(), "ShadowTLS v2/v3 requires password")?;
+                }
+                Ok(())
+            }
+            "naive" => {
+                let c = self.settings_as::<NaiveClientConfig>()?;
+                require(!c.Address.is_empty() && c.Port != 0, "NaiveProxy requires address and port")
+            }
+            "trusttunnel" => {
+                let c = self.settings_as::<TrustTunnelClientConfig>()?;
+                require(!c.Address.is_empty() && c.Port != 0, "TrustTunnel requires address and port")
+            }
+            "juicity" => {
+                let c = self.settings_as::<JuicityClientConfig>()?;
+                require(!c.Address.is_empty() && c.Port != 0, "Juicity requires address and port")?;
+                check_id(&c.UUID)
+            }
+            "snell" => {
+                let c = self.settings_as::<SnellClientConfig>()?;
+                require(
+                    !c.Address.is_empty() && c.Port != 0 && !c.PSK.is_empty(),
+                    "Snell requires address, port, and psk",
+                )
+            }
+            "shadowsocksr" | "ssr" => {
+                let c = self.settings_as::<ShadowsocksRClientConfig>()?;
+                require(
+                    !c.Address.is_empty() && c.Port != 0 && !c.Password.is_empty(),
+                    "ShadowsocksR requires address, port, and password",
+                )
+            }
+            "ssh" => {
+                let c = self.settings_as::<SshClientConfig>()?;
+                require(!c.Address.is_empty() && c.Port != 0, "SSH requires address and port")
+            }
+            "mieru" => {
+                let c = self.settings_as::<MieruClientConfig>()?;
+                require(
+                    !c.Address.is_empty() && c.Port != 0 && !c.Username.is_empty(),
+                    "Mieru requires address, port, and username",
+                )
+            }
+            "dnstt" | "vaydns" | "slipstream" | "masterdns" | "stormdns" | "cottendns"
+            | "soar" => {
+                let c: DnsTunnelClientConfig = self.settings_as()?;
+                require(
+                    !c.Domain.is_empty() || !c.Domains.is_empty(),
+                    "DNS tunnel outbound requires domain or domains",
+                )?;
+                require(
+                    !c.Resolvers.is_empty() || (!c.Address.is_empty() && c.Port != 0),
+                    "DNS tunnel outbound requires resolvers or address+port",
+                )?;
+                require(c.Encryption <= 5, "DNS tunnel encryption method must be 0..=5")
+            }
+            "mrtt" | "qwdtt" | "wdtt-plus" | "wdttplus" | "csqtt" | "freeturn" | "olcrtc"
+            | "openflux" => {
+                let c: RtcTunnelClientConfig = self.settings_as()?;
+                require(
+                    (!c.Address.is_empty() && c.Port != 0) || !c.TurnServer.is_empty(),
+                    "WebRTC/TURN tunnel outbound requires address+port or turnServer",
+                )
+            }
+            "selector" => {
+                let c: SelectorConfig = self.settings_as()?;
+                require(!c.Outbounds.is_empty(), "selector requires at least one outbound")
+            }
+            "urltest" | "auto-selector" | "autoselector" => {
+                let c: UrlTestConfig = self.settings_as()?;
+                require(!c.Outbounds.is_empty(), "urltest requires at least one outbound")
+            }
             "masque" => require(
                 self.settings_as::<MasqueClientConfig>()?.Port != 0,
                 "MASQUE requires port",
@@ -584,13 +768,68 @@ impl ShadowsocksServerConfig {
     }
 }
 
+fn decode_wg_key(k: &str) -> Option<[u8; 32]> {
+    if k.len() == 64 {
+        let mut out = [0u8; 32];
+        hex::decode_to_slice(k, &mut out).ok()?;
+        return Some(out);
+    }
+    let decoded = decode_key(k)?;
+    decoded.try_into().ok()
+}
+
+fn validate_awg_ipacket_spec(spec: &str) -> Result<()> {
+    if spec.is_empty() {
+        return Ok(());
+    }
+    require(
+        !spec.contains(['\r', '\n', '\0']),
+        "invalid AmneziaWG signature packet",
+    )?;
+    let mut rest = spec;
+    while let Some(start) = rest.find('<') {
+        let after = &rest[start + 1..];
+        let end = after
+            .find('>')
+            .ok_or_else(|| XrayError::Config("invalid AmneziaWG signature packet: missing '>'".into()))?;
+        let tag = &after[..end];
+        let mut parts = tag.split_whitespace();
+        let kind = parts
+            .next()
+            .ok_or_else(|| XrayError::Config("invalid AmneziaWG signature packet: empty tag".into()))?;
+        let arg = parts.next().unwrap_or("");
+        match kind {
+            "b" => {
+                let hex_str = arg.strip_prefix("0x").unwrap_or(arg);
+                require(
+                    !hex_str.is_empty()
+                        && hex_str.len().is_multiple_of(2)
+                        && hex::decode(hex_str).is_ok(),
+                    "invalid AmneziaWG <b> hex tag",
+                )?;
+            }
+            "r" | "rc" | "rd" | "dz" => {
+                arg.parse::<usize>()
+                    .map_err(|_| XrayError::Config(format!("invalid AmneziaWG <{kind}> length")))?;
+            }
+            "t" | "c" | "d" | "ds" => {}
+            other => {
+                return Err(XrayError::Config(format!(
+                    "unknown AmneziaWG signature tag <{other}>"
+                )));
+            }
+        }
+        rest = &after[end + 1..];
+    }
+    Ok(())
+}
+
 impl WireGuardConfig {
     fn validate(&self) -> Result<()> {
-        let key = |k: &str| {
-            (k.len() == 64 && k.bytes().all(|b| b.is_ascii_hexdigit()))
-                || decode_key(k).is_some_and(|v| v.len() == 32)
-        };
-        require(key(&self.SecretKey), "invalid WireGuard secret key")?;
+        require(
+            decode_wg_key(&self.SecretKey).is_some(),
+            "invalid WireGuard secret key",
+        )?;
         require(
             matches!(self.Reserved.len(), 0 | 3),
             "reserved should be empty or three bytes",
@@ -600,10 +839,47 @@ impl WireGuardConfig {
             self.Address.iter().all(address),
             "invalid WireGuard address",
         )?;
+        let jmin = self.Jmin.unwrap_or(0);
+        let jmax = self.Jmax.unwrap_or(0);
+        require(jmin <= jmax, "AmneziaWG jmin must not exceed jmax")?;
+        let headers = [
+            self.H1.unwrap_or(AwgUintRange::single(1)),
+            self.H2.unwrap_or(AwgUintRange::single(2)),
+            self.H3.unwrap_or(AwgUintRange::single(3)),
+            self.H4.unwrap_or(AwgUintRange::single(4)),
+        ];
+        for i in 0..headers.len() {
+            for j in (i + 1)..headers.len() {
+                require(
+                    !headers[i].overlaps(headers[j]),
+                    "AmneziaWG h1-h4 ranges must not overlap",
+                )?;
+            }
+        }
+        if !self.HeaderProtectionKey.is_empty() {
+            let hp_key = decode_wg_key(&self.HeaderProtectionKey)
+                .ok_or_else(|| XrayError::Config("invalid AmneziaWG header_protection_key".into()))?;
+            if hp_key != [0u8; 32] {
+                for (idx, padding) in [self.S1, self.S2, self.S3, self.S4].iter().enumerate() {
+                    if padding.unwrap_or(0) < 12 {
+                        return Err(XrayError::Config(format!(
+                            "AmneziaWG header protection requires s{} >= 12",
+                            idx + 1
+                        )));
+                    }
+                }
+            }
+        }
+        for spec in [&self.I1, &self.I2, &self.I3, &self.I4, &self.I5] {
+            validate_awg_ipacket_spec(spec)?;
+        }
         for peer in &self.Peers {
-            require(key(&peer.PublicKey), "invalid WireGuard public key")?;
             require(
-                peer.PreSharedKey.is_empty() || key(&peer.PreSharedKey),
+                decode_wg_key(&peer.PublicKey).is_some(),
+                "invalid WireGuard public key",
+            )?;
+            require(
+                peer.PreSharedKey.is_empty() || decode_wg_key(&peer.PreSharedKey).is_some(),
                 "invalid WireGuard pre-shared key",
             )?;
             require(
@@ -614,8 +890,173 @@ impl WireGuardConfig {
                 peer.Endpoint.is_empty() || host_port(&peer.Endpoint),
                 "invalid WireGuard endpoint",
             )?;
+            if !peer.RelayKey.is_empty() {
+                require(
+                    decode_wg_key(&peer.RelayKey).is_some(),
+                    "invalid AmneziaWG relay_key",
+                )?;
+            }
+            if !peer.RelayPath.is_empty() {
+                let bytes = hex::decode(&peer.RelayPath)
+                    .map_err(|_| XrayError::Config("invalid AmneziaWG relay_path hex".into()))?;
+                require(
+                    bytes.len() <= 64,
+                    "AmneziaWG relay_path must be at most 64 bytes",
+                )?;
+            }
+        }
+        if let Some(obfs) = &self.Obfs {
+            obfs.validate()?;
+            let has_awg = self.Jc.unwrap_or(0) != 0
+                || self.S1.unwrap_or(0) != 0
+                || self.S2.unwrap_or(0) != 0
+                || self.S3.unwrap_or(0) != 0
+                || self.S4.unwrap_or(0) != 0
+                || self.H1.is_some()
+                || self.H2.is_some()
+                || self.H3.is_some()
+                || self.H4.is_some()
+                || !self.HeaderProtectionKey.is_empty()
+                || self.RandomTrailers.unwrap_or(false);
+            require(
+                !has_awg,
+                "WireGuard obfuscation cannot be combined with AmneziaWG",
+            )?;
         }
         Ok(())
+    }
+}
+
+fn validate_phobos_media(pt: Option<u8>, clock: Option<u16>) -> Result<()> {
+    require(pt.unwrap_or(0) <= 127, "media_pt must be in 0..=127")?;
+    require(
+        clock.unwrap_or(0) <= 1000,
+        "media_clock must be in 0..=1000",
+    )?;
+    Ok(())
+}
+
+impl WireGuardObfsConfig {
+    fn validate(&self) -> Result<()> {
+        require(!self.Key.is_empty(), "WireGuard obfs key is required")?;
+        match self.Type.trim().to_ascii_lowercase().as_str() {
+            "wg-obfuscator" | "clusterm" | "phobos" => {
+                match self.Masking.trim().to_ascii_lowercase().as_str() {
+                    "" | "none" | "auto" | "stun" | "media" => {}
+                    "tls" => {
+                        return Err(XrayError::Config(
+                            "TLS masking is available in Phobos SOCKS5 mode only".into(),
+                        ));
+                    }
+                    other => {
+                        return Err(XrayError::Config(format!(
+                            "unknown WireGuard obfs masking: {other}"
+                        )));
+                    }
+                }
+                require(
+                    self.MaxDummy.unwrap_or(4) <= 1024,
+                    "wg-obfuscator max_dummy must be <= 1024",
+                )?;
+                validate_phobos_media(self.MediaPT, self.MediaClock)?;
+            }
+            "wgobfs" | "xt_wgobfs" | "rs-wgobfs" => {}
+            other => {
+                return Err(XrayError::Config(format!(
+                    "unknown WireGuard obfuscator: {other}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+impl PhobosClientConfig {
+    fn validate(&self) -> Result<()> {
+        require(!self.Address.is_empty(), "Phobos address is required")?;
+        require(self.Port != 0, "Phobos port is required")?;
+        require(!self.Key.is_empty(), "Phobos key is required")?;
+        match self.Masking.trim().to_ascii_lowercase().as_str() {
+            "" | "none" | "auto" | "stun" | "media" | "tls" => {}
+            other => {
+                return Err(XrayError::Config(format!(
+                    "unknown Phobos masking: {other}"
+                )));
+            }
+        }
+        validate_phobos_media(self.MediaPT, self.MediaClock)
+    }
+}
+
+impl PhobosServerConfig {
+    fn validate(&self) -> Result<()> {
+        require(!self.Key.is_empty(), "Phobos key is required")?;
+        match self.Masking.trim().to_ascii_lowercase().as_str() {
+            "" | "none" | "auto" | "stun" | "media" | "tls" => {}
+            other => {
+                return Err(XrayError::Config(format!(
+                    "unknown Phobos masking: {other}"
+                )));
+            }
+        }
+        validate_phobos_media(self.MediaPT, self.MediaClock)
+    }
+}
+
+impl FedarishaStorageConfig {
+    fn validate(&self) -> Result<()> {
+        let kind = if !self.Type.is_empty() {
+            self.Type.trim().to_ascii_lowercase()
+        } else if !self.Bucket.is_empty() {
+            "s3".into()
+        } else if !self.LocalDir.is_empty() {
+            "local".into()
+        } else {
+            String::new()
+        };
+        match kind.as_str() {
+            "s3" => {
+                require(!self.Bucket.trim().is_empty(), "Fedarisha S3 bucket required")?;
+                require(
+                    !self.AccessKey.trim().is_empty(),
+                    "Fedarisha S3 accessKey required",
+                )?;
+                require(
+                    !self.SecretKey.trim().is_empty(),
+                    "Fedarisha S3 secretKey required",
+                )?;
+                require(
+                    !self.Endpoint.trim().is_empty() || !self.Region.trim().is_empty(),
+                    "Fedarisha S3 endpoint or region required",
+                )?;
+                Ok(())
+            }
+            "local" => {
+                require(
+                    !self.LocalDir.trim().is_empty(),
+                    "Fedarisha localDir required",
+                )?;
+                Ok(())
+            }
+            "" => Err(XrayError::Config(
+                "Fedarisha storage backend is not configured".into(),
+            )),
+            other => Err(XrayError::Config(format!(
+                "unsupported Fedarisha storage type: {other}"
+            ))),
+        }
+    }
+}
+
+impl FedarishaClientConfig {
+    fn validate(&self) -> Result<()> {
+        self.Storage.validate()
+    }
+}
+
+impl FedarishaServerConfig {
+    fn validate(&self) -> Result<()> {
+        self.Storage.validate()
     }
 }
 

@@ -120,6 +120,19 @@ pub fn New(cfg: &InboundDetourConfig, _ctx: &ProxyBuildContext) -> Result<Arc<dy
     Ok(Arc::new(Inbound::new(cfg.Tag.clone(), config, None)))
 }
 
+/// Build a TUN inbound backed by a caller-supplied [`Tun`] device (e.g. mobile VPN fd or simulated stack).
+pub fn NewWithDevice(
+    cfg: &InboundDetourConfig,
+    device: Arc<dyn Tun>,
+) -> Result<Arc<dyn InboundHandler>> {
+    let config = Arc::new(Config::parse(cfg)?);
+    Ok(Arc::new(Inbound::new(
+        cfg.Tag.clone(),
+        config,
+        Some(device),
+    )))
+}
+
 pub(crate) struct Inbound {
     tag: String,
     config: Arc<Config>,

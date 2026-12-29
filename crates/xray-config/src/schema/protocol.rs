@@ -1535,6 +1535,8 @@ pub struct DnsTunnelClientConfig {
     pub Cert: String,
     #[serde(rename = "mtu")]
     pub Mtu: u16,
+    #[serde(rename = "tls", skip_serializing_if = "Option::is_none")]
+    pub Tls: Option<ProtocolTlsConfig>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

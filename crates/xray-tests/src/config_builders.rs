@@ -35,13 +35,21 @@ pub fn freedom() -> Value {
 }
 
 pub fn dokodemo(port: u16, target: SocketAddr, network: &str) -> Value {
-    inbound(
-        "dokodemo-door",
-        port,
-        json!({
-            "network": network, "address": target.ip(), "port": target.port(),
-        }),
-    )
+    dokodemo_tagged("in", port, target, network)
+}
+
+pub fn dokodemo_tagged(tag: &str, port: u16, target: SocketAddr, network: &str) -> Value {
+    json!({
+        "tag": tag,
+        "listen": LOOPBACK,
+        "port": port,
+        "protocol": "dokodemo-door",
+        "settings": {
+            "network": network,
+            "address": target.ip(),
+            "port": target.port(),
+        },
+    })
 }
 
 /// The newer names for the same listener and outbound as `dokodemo-door` and `freedom`.

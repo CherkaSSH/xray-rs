@@ -34,7 +34,7 @@ use std::{
         atomic::{AtomicU16, AtomicU32, AtomicUsize, Ordering},
     },
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
@@ -235,7 +235,7 @@ impl DnsTunnelClientSession {
         }
         let mut resolvers = Vec::new();
         for spec in &resolver_specs {
-            resolvers.push(ResolverEndpoint::parse(spec).await?);
+            resolvers.push(ResolverEndpoint::parse(spec, cfg.Tls.as_ref()).await?);
         }
         if resolvers.is_empty() {
             return Err(XrayError::Config("dns tunnel requires at least one resolver".into()));
@@ -276,9 +276,42 @@ impl DnsTunnelClientSession {
         };
         init_payload.extend_from_slice(&psk_tag[..8]);
 
-        let q = build_dns_query(qid.fetch_add(1, Ordering::Relaxed), &init_payload, &domains[0], rtype)?;
-        let resp_raw = resolvers[0].exchange(&udp_sock, &q).await?;
-        let resp = parse_dns_response(&resp_raw)?;
+        let mut resolver_cooldown: Vec<Option<Instant>> = vec![None; resolvers.len()];
+        let mut resp_opt = None;
+        let mut last_err = None;
+        for (ri, resolver) in resolvers.iter().enumerate() {
+            let q = build_dns_query(
+                qid.fetch_add(1, Ordering::Relaxed),
+                &init_payload,
+                &domains[ri % domains.len()],
+                rtype,
+            )?;
+            match resolver.exchange(&udp_sock, &q).await {
+                Ok(raw) => match parse_dns_response(&raw) {
+                    Ok(r) => {
+                        rr_idx.store(ri, Ordering::Relaxed);
+                        resp_opt = Some(r);
+                        break;
+                    }
+                    Err(e) => {
+                        resolver_cooldown[ri] = Some(Instant::now() + Duration::from_secs(10));
+                        last_err = Some(e);
+                    }
+                },
+                Err(e) => {
+                    resolver_cooldown[ri] = Some(Instant::now() + Duration::from_secs(10));
+                    last_err = Some(e);
+                }
+            }
+        }
+        let resp = match resp_opt {
+            Some(r) => r,
+            None => {
+                return Err(last_err.unwrap_or_else(|| {
+                    XrayError::Protocol("dns tunnel INIT failed on all resolvers".into())
+                }));
+            }
+        };
         if resp.len() < 1 + 4 + 32 || resp[0] != PKT_INIT_ACK || resp[1..5] != session_id {
             return Err(XrayError::Auth("dns tunnel INIT_ACK invalid".into()));
         }
@@ -363,7 +396,12 @@ impl DnsTunnelClientSession {
 
                 let idx = rr_idx.fetch_add(1, Ordering::Relaxed);
                 let dom = &domains[idx % domains.len()];
-                let resolver = &resolvers[idx % resolvers.len()];
+                let now = Instant::now();
+                let res_i = (0..resolvers.len())
+                    .map(|off| (idx + off) % resolvers.len())
+                    .find(|&ri| resolver_cooldown[ri].is_none_or(|until| now >= until))
+                    .unwrap_or(idx % resolvers.len());
+                let resolver = &resolvers[res_i];
                 let max_chunk = max_query_payload(dom).saturating_sub(28);
 
                 let (pkt_type, chunk) = if out_queue.is_empty() {
@@ -404,8 +442,15 @@ impl DnsTunnelClientSession {
                 };
 
                 let resp_raw = match resolver.exchange(&udp_sock, &q_bytes).await {
-                    Ok(r) => r,
+                    Ok(r) => {
+                        resolver_cooldown[res_i] = None;
+                        r
+                    }
                     Err(_) => {
+                        if resolvers.len() > 1 {
+                            resolver_cooldown[res_i] =
+                                Some(Instant::now() + Duration::from_secs(10));
+                        }
                         // Requeue unsent data on transient resolver timeout.
                         if pkt_type == PKT_DATA && !chunk.is_empty() {
                             tx_seq = tx_seq.wrapping_sub(1);

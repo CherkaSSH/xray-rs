@@ -257,6 +257,15 @@ async fn handle_http(mut stream: TcpStream, state: Arc<ClashState>) -> Result<()
         }
         ("PUT", p) if p.starts_with("/proxies/") => {
             let name = p.trim_start_matches("/proxies/");
+            if xray_proxy::group::get_group(name).is_none() {
+                return write_response(
+                    &mut stream,
+                    404,
+                    "Not Found",
+                    Some(json!({"message": "proxy group not found"})),
+                )
+                .await;
+            }
             let target = serde_json::from_str::<Value>(body)
                 .ok()
                 .and_then(|v| v.get("name").and_then(Value::as_str).map(str::to_owned))
@@ -268,7 +277,7 @@ async fn handle_http(mut stream: TcpStream, state: Arc<ClashState>) -> Result<()
                     &mut stream,
                     400,
                     "Bad Request",
-                    Some(json!({"message": "invalid selector or outbound member"})),
+                    Some(json!({"message": "invalid outbound member"})),
                 )
                 .await
             }

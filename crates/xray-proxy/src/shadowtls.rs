@@ -47,7 +47,6 @@ use xray_config::{
 
 type HmacSha1 = Hmac<Sha1>;
 
-const TLS_CONTENT_CHANGE_CIPHER: u8 = 0x14;
 const TLS_CONTENT_HANDSHAKE: u8 = 0x16;
 const TLS_CONTENT_APP_DATA: u8 = 0x17;
 const TLS_RECORD_HEADER_LEN: usize = 5;
@@ -582,41 +581,65 @@ impl InboundHandler for Inbound {
                             V2_HMAC_LEN
                         };
                         let seq0 = 0u64.to_be_bytes();
+                        let mut app_data_seen = 0u8;
+                        let mut decoy_buf = [0u8; 4096];
                         for _ in 0..8 {
-                            let Ok((cct, cver, cpayload)) = read_tls_record(&mut client_tcp).await
-                            else {
-                                return;
+                            enum Ev {
+                                Client(io::Result<(u8, [u8; 2], Vec<u8>)>),
+                                Decoy(io::Result<usize>),
+                            }
+                            let ev = tokio::select! {
+                                r = read_tls_record(&mut client_tcp) => Ev::Client(r),
+                                r = decoy_tcp.read(&mut decoy_buf), if app_data_seen > 0 => Ev::Decoy(r),
                             };
-                            if cct == TLS_CONTENT_APP_DATA && cpayload.len() >= tag_len {
-                                let (tag_bytes, inner) = cpayload.split_at(tag_len);
-                                for user in users.iter() {
-                                    let expected = if version >= 3 {
-                                        hmac_sha1(
-                                            &user.password,
-                                            &[&server_random, &seq0, inner],
-                                        )[..V3_HMAC_LEN]
-                                            .to_vec()
-                                    } else {
-                                        hmac_sha1(&user.password, &[inner])[..V2_HMAC_LEN].to_vec()
-                                    };
-                                    if tag_bytes == expected.as_slice() {
-                                        authed_user = Some(user.clone());
-                                        initial_payload = inner.to_vec();
-                                        break;
+                            match ev {
+                                Ev::Decoy(Ok(0)) | Ev::Decoy(Err(_)) => break,
+                                Ev::Decoy(Ok(n)) => {
+                                    if client_tcp.write_all(&decoy_buf[..n]).await.is_err() {
+                                        return;
                                     }
-                                }
-                                if authed_user.is_some() {
+                                    // Decoy already replied to an unauthenticated client request.
                                     break;
                                 }
-                            }
-                            if write_tls_record(&mut decoy_tcp, cct, cver, &cpayload)
-                                .await
-                                .is_err()
-                            {
-                                return;
-                            }
-                            if cct == TLS_CONTENT_CHANGE_CIPHER {
-                                continue;
+                                Ev::Client(Err(_)) => return,
+                                Ev::Client(Ok((cct, cver, cpayload))) => {
+                                    if cct == TLS_CONTENT_APP_DATA && cpayload.len() >= tag_len {
+                                        let (tag_bytes, inner) = cpayload.split_at(tag_len);
+                                        for user in users.iter() {
+                                            let expected = if version >= 3 {
+                                                hmac_sha1(
+                                                    &user.password,
+                                                    &[&server_random, &seq0, inner],
+                                                )[..V3_HMAC_LEN]
+                                                    .to_vec()
+                                            } else {
+                                                hmac_sha1(&user.password, &[inner])[..V2_HMAC_LEN]
+                                                    .to_vec()
+                                            };
+                                            if tag_bytes == expected.as_slice() {
+                                                authed_user = Some(user.clone());
+                                                initial_payload = inner.to_vec();
+                                                break;
+                                            }
+                                        }
+                                        if authed_user.is_some() {
+                                            break;
+                                        }
+                                    }
+                                    if write_tls_record(&mut decoy_tcp, cct, cver, &cpayload)
+                                        .await
+                                        .is_err()
+                                    {
+                                        return;
+                                    }
+                                    if cct == TLS_CONTENT_APP_DATA {
+                                        app_data_seen += 1;
+                                        // Record 1 = TLS 1.3 Finished, Record 2 = first AppData.
+                                        if app_data_seen >= 2 {
+                                            break;
+                                        }
+                                    }
+                                }
                             }
                         }
 

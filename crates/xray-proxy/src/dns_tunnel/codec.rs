@@ -291,14 +291,16 @@ pub(super) fn parse_dns_response(raw: &[u8]) -> Result<Vec<u8>> {
 pub(super) enum ResolverEndpoint {
     Udp(SocketAddr),
     Doh(String, reqwest::Client),
-    Dot(String, u16, Arc<rustls::ClientConfig>),
+    Dot(String, u16, String, Arc<rustls::ClientConfig>),
 }
 
 impl ResolverEndpoint {
-    pub(super) async fn parse(spec: &str) -> Result<Self> {
+    pub(super) async fn parse(spec: &str, tls_override: Option<&ProtocolTlsConfig>) -> Result<Self> {
         let s = spec.trim();
         if s.starts_with("https://") || s.starts_with("http://") {
+            let insecure = tls_override.is_some_and(|t| t.Insecure);
             let client = reqwest::Client::builder()
+                .danger_accept_invalid_certs(insecure)
                 .timeout(Duration::from_secs(10))
                 .build()
                 .map_err(|e| XrayError::Config(format!("doh client: {e}")))?;
@@ -310,14 +312,14 @@ impl ResolverEndpoint {
             } else {
                 (rest.to_owned(), 853)
             };
-            let tls = ProtocolTlsConfig {
-                Enabled: true,
-                ServerName: host.clone(),
-                Insecure: false,
-                ..Default::default()
-            };
+            let mut tls = tls_override.cloned().unwrap_or_default();
+            tls.Enabled = true;
+            if tls.ServerName.is_empty() {
+                tls.ServerName = host.clone();
+            }
+            let sni = tls.ServerName.clone();
             let cfg = build_rustls_client(&tls, &["dot"])?;
-            return Ok(Self::Dot(host, port, Arc::new(cfg)));
+            return Ok(Self::Dot(host, port, sni, Arc::new(cfg)));
         }
         let clean = s.strip_prefix("udp://").unwrap_or(s);
         let addr = if let Ok(sa) = clean.parse::<SocketAddr>() {
@@ -359,10 +361,10 @@ impl ResolverEndpoint {
                     .map_err(|e| XrayError::Protocol(format!("doh body: {e}")))?;
                 Ok(bytes.to_vec())
             }
-            Self::Dot(host, port, tls_cfg) => {
+            Self::Dot(host, port, sni_name, tls_cfg) => {
                 let addr = resolve_socket_addr(host, *port).await?;
                 let tcp = TcpStream::connect(addr).await?;
-                let sni = rustls::pki_types::ServerName::try_from(host.clone())
+                let sni = rustls::pki_types::ServerName::try_from(sni_name.clone())
                     .map_err(|_| XrayError::Tls("dot sni".into()))?;
                 let mut tls = TlsConnector::from(tls_cfg.clone())
                     .connect(sni, tcp)

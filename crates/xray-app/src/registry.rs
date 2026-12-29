@@ -838,6 +838,10 @@ fn with_freedom_proxy_protocol(cfg: &OutboundDetourConfig) -> Result<OutboundDet
             "settings": {"version": version}
         }));
     }
+    if let Some(obj) = out.Settings.as_object_mut() {
+        obj.remove("proxyProtocol");
+        obj.remove("ProxyProtocol");
+    }
     Ok(out)
 }
 

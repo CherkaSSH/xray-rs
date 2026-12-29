@@ -1023,27 +1023,32 @@ fn amneziawg_3_1_schema_validation_and_protobuf_roundtrip() {
     alias_cfg.validate().unwrap();
 
     // Protobuf roundtrip preserves all AWG 3.1 options.
-    let root = Config {
-        OutboundConfigs: vec![outbound("wireguard", full_settings)],
-        ..Default::default()
-    };
-    let pb = crate::loader::encode_protobuf_config(&root).unwrap();
-    let decoded = crate::loader::decode_protobuf_config(&pb).unwrap();
-    let wg: WireGuardConfig = decoded.OutboundConfigs[0].settings_as().unwrap();
-    assert_eq!(wg.Jc, Some(4));
-    assert_eq!(wg.Jmin, Some(40));
-    assert_eq!(wg.Jmax, Some(70));
-    assert_eq!((wg.S1, wg.S2, wg.S3, wg.S4), (Some(15), Some(18), Some(20), Some(24)));
-    assert_eq!(wg.H1, Some(AwgUintRange::new(100000, 100999)));
-    assert_eq!(wg.H4, Some(AwgUintRange::single(400000)));
-    assert_eq!(wg.I1, "<b 0xdeadbeef><t><c><r 8><rc 4><rd 4>");
-    assert_eq!(wg.HeaderProtectionKey, hp_key);
-    assert_eq!(wg.ContentPaddingAddition, Some(AwgUintRange::new(16, 64)));
-    assert_eq!(wg.RandomTrailers, Some(true));
-    assert_eq!(wg.DisableCookies, Some(true));
-    assert_eq!(wg.Peers[0].KeepAlive, Some(AwgUintRange::new(20, 30)));
-    assert_eq!(wg.Peers[0].RelayKey, relay_key);
-    assert_eq!(wg.Peers[0].RelayPath, "0102030405060708");
+    #[cfg(feature = "extra-formats")]
+    {
+        let root = Config {
+            OutboundConfigs: vec![outbound("wireguard", full_settings)],
+            ..Default::default()
+        };
+        let pb = crate::loader::encode_protobuf_config(&root).unwrap();
+        let decoded = crate::loader::decode_protobuf_config(&pb).unwrap();
+        let wg: WireGuardConfig = decoded.OutboundConfigs[0].settings_as().unwrap();
+        assert_eq!(wg.Jc, Some(4));
+        assert_eq!(wg.Jmin, Some(40));
+        assert_eq!(wg.Jmax, Some(70));
+        assert_eq!((wg.S1, wg.S2, wg.S3, wg.S4), (Some(15), Some(18), Some(20), Some(24)));
+        assert_eq!(wg.H1, Some(AwgUintRange::new(100000, 100999)));
+        assert_eq!(wg.H4, Some(AwgUintRange::single(400000)));
+        assert_eq!(wg.I1, "<b 0xdeadbeef><t><c><r 8><rc 4><rd 4>");
+        assert_eq!(wg.HeaderProtectionKey, hp_key);
+        assert_eq!(wg.ContentPaddingAddition, Some(AwgUintRange::new(16, 64)));
+        assert_eq!(wg.RandomTrailers, Some(true));
+        assert_eq!(wg.DisableCookies, Some(true));
+        assert_eq!(wg.Peers[0].KeepAlive, Some(AwgUintRange::new(20, 30)));
+        assert_eq!(wg.Peers[0].RelayKey, relay_key);
+        assert_eq!(wg.Peers[0].RelayPath, "0102030405060708");
+    }
+    #[cfg(not(feature = "extra-formats"))]
+    let _ = (&full_settings, &hp_key);
 
     // Validation rejections:
     // 1. jmin > jmax
